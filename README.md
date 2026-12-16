@@ -1,6 +1,6 @@
 # DevQ for Apple silicon
 
-DevQ keeps a per-user queue for background work on a Mac. It watches new processes across projects. You can keep using existing commands, without a wrapper or a project configuration file.
+DevQ keeps a per-user queue for background work on a Mac. It watches new processes across projects. It can also show live CPU history, memory headroom, paging, scheduling delay and individual workers in a native macOS menu bar popover.
 
 ## Install on a new Mac
 
@@ -9,6 +9,7 @@ Use an Apple silicon Mac running macOS 13 or later with the Apple Command Line T
 ```sh
 sh test.sh
 sh install.sh
+sh menu/install.sh
 ~/.local/bin/devq status
 ```
 
@@ -24,6 +25,16 @@ The tests build locally, run a private queue with disposable workers and simulat
 | `~/.local/bin/devq on` | Start and enable the service |
 
 Use the short command `devq` if `~/.local/bin` is already on your PATH. The source and controller live in `~/.local/share/devq`. The login item is `~/Library/LaunchAgents/local.devq.agent.plist`. All scheduler state lives in `~/.local/state/devq`.
+
+## Menu bar
+
+Choose the Q in the menu bar. Its number is the count of waiting workers. The menu follows the system appearance. It reads the local controller every two seconds. The graph shows the last 5, 15 or 60 minutes and leaves gaps during sleep. **Running** includes admitted and lower-priority workers. **Waiting** shows each hold's reason, position and duration. **Observed** shows heavy work left alone by the scheduler. Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load and the number of learned patterns.
+
+**Tune the queue** by clicking the mode button at bottom right. Choose **Manual** to edit thresholds, then **Apply**. Pace sets the point where DevQ starts spacing out new jobs. Hold sets the upper threshold. Load matters under CPU contention. Swap I/O is measured in MiB per second. Increasing the memory reserve leaves more room for other apps. Lowering the wake delay threshold makes the controller more sensitive to scheduling stalls.
+
+DevQ continues reacting to live measurements in both modes. Manual mode saves the previous automatic thresholds in `~/.local/state/devq/policy.automatic`. Reset copies them into the draft. Choose **Automatic** and apply to restore them and release the override. Automatic tuning tools should respect the marker, take an exclusive lock on `tuning.lock`, and recheck before writing. The menu refuses stale edits, requests a hot reload, checks acknowledgement, and attempts rollback on failure. It leaves worker priority and safety releases untouched.
+
+The menu is optional. On an existing DevQ 2 installation, run only `sh menu/install.sh` from this checkout. It builds locally for Apple silicon using the macOS SDK and Swift compiler, ad hoc signs `~/Applications/DevQ.app` and starts it on login via `~/Library/LaunchAgents/local.devq.menu.plist`. No administrator account is needed. The installer refuses to overwrite an existing menu installation. Quitting the menu leaves the queue running. Reopen the menu from Applications. To build without installing, use `sh menu/build.sh`. A separate Codex review schedule is not required or created.
 
 ## Agent awareness
 

@@ -1,0 +1,145 @@
+import Foundation
+
+struct Worker: Identifiable {
+  let id: Int
+  let kind: String
+  let cores: Double
+  let mib: Int
+  let name: String
+  let detail: String
+
+  init?(_ line: Substring) {
+    let cols = line.split(maxSplits: 6, whereSeparator: { $0 == " " })
+    guard cols.count == 7, let pid = Int(cols[0]), let cpu = Double(cols[2]),
+      let ram = Int(cols[3])
+    else { return nil }
+    id = pid
+    kind = String(cols[1])
+    cores = cpu
+    mib = ram
+    let parts = String(cols[6]).components(separatedBy: "  #")
+    name = parts[0].trimmingCharacters(in: .whitespaces)
+    detail = parts.count > 1 ? "#" + parts[1].replacingOccurrences(of: "  ", with: " · ") : ""
+  }
+
+  var footprint: String {
+    mib >= 1024 ? String(format: "%.1f GB", Double(mib) / 1024) : "\(mib) MB"
+  }
+}
+
+struct Sample {
+  let date: Double
+  let cpu: Double
+}
+
+struct Snapshot {
+  var online = false
+  var cpu = 0.0, load = 0.0, swap = 0.0, swapUsed = 0.0, lag = 0.0, budget = 0.0
+  var pressure = 0, learned = 0, cores = 0
+  var ram = 0.0
+  var gate = "offline"
+  var workers = [Worker]()
+  var waiting: [Worker] { workers.filter { $0.kind == "waiting" } }
+  var running: [Worker] { workers.filter { ["running", "priority"].contains($0.kind) } }
+  var others: [Worker] { workers.filter { $0.kind == "accounted" }.sorted { $0.cores > $1.cores } }
+
+  init(_ text: String = "") {
+    let lines = text.split(separator: "\n")
+    guard lines.count >= 6, lines[0].hasPrefix("DevQ "),
+      lines[1].hasPrefix("CPU "), lines[2].hasPrefix("Admission ")
+    else { return }
+    let metrics = lines.prefix(5).map { $0.split(separator: " ") }
+    guard metrics[0].count >= 6, metrics[1].count >= 19, metrics[2].count >= 6,
+      metrics[4].count >= 8
+    else { return }
+    func value(_ line: Int, _ i: Int) -> Double {
+      Double(metrics[line][i].replacingOccurrences(of: "%", with: "")) ?? 0
+    }
+    let head = metrics[0]
+    cores = Int(head[head.count - 5]) ?? 0
+    ram = Double(head[head.count - 3]) ?? 0
+    cpu = value(1, 1)
+    load = value(1, 3)
+    swap = value(1, 6)
+    swapUsed = value(1, 10)
+    lag = value(1, 14)
+    pressure = Int(metrics[1].last!) ?? 0
+    gate = String(metrics[2][1])
+    budget = value(2, 4)
+    learned = Int(metrics[4][7]) ?? 0
+    workers = lines.dropFirst(6).compactMap(Worker.init)
+    online = true
+  }
+}
+
+struct Limits: Equatable {
+  var numbers: [Double]
+  init?(_ raw: Data) {
+    let tokens = String(decoding: raw, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+    let values = tokens.compactMap { Double($0) }
+    guard values.count == 8, values.allSatisfy(\.isFinite) else { return nil }
+    numbers = Array(values.prefix(6))
+  }
+  var valid: Bool {
+    numbers[0] > 0 && numbers[0] < numbers[1] && numbers[1] < 10000 && numbers[2] > 0
+      && numbers[2] < numbers[3] && numbers[3] < 1e6 && numbers[4] >= 0 && numbers[5] > 0
+      && numbers[5] < 10000
+  }
+}
+
+struct Policy {
+  let value: Limits
+  let automatic: Limits
+  let manual: Bool
+  let token: String
+
+  init?(directory: URL) {
+    let baseURL = directory.appendingPathComponent("policy.automatic")
+    guard let raw = try? Data(contentsOf: directory.appendingPathComponent("policy")),
+      let current = Limits(raw)
+    else { return nil }
+    let base = try? Data(contentsOf: baseURL)
+    self.value = current
+    self.manual = base != nil
+    self.automatic = base.flatMap(Limits.init) ?? current
+    self.token = (raw + Data([0]) + (base ?? Data())).base64EncodedString()
+  }
+}
+
+enum Local {
+  static let home = FileManager.default.homeDirectoryForCurrentUser
+  static let directory = home.appendingPathComponent(".local/state/devq")
+
+  static func snapshot() -> Snapshot {
+    let url = directory.appendingPathComponent("status")
+    guard
+      let stamp = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+        .contentModificationDate,
+      abs(stamp.timeIntervalSinceNow) < 10, let raw = try? String(contentsOf: url, encoding: .utf8)
+    else { return Snapshot() }
+    return Snapshot(raw)
+  }
+
+  static func samples(window: Int) -> [Sample] {
+    var rows = [Sample]()
+    let from = Date().timeIntervalSince1970 - Double(window * 60)
+    for name in ["history.csv", "history.previous.csv"] {
+      let url = directory.appendingPathComponent(name)
+      guard let file = try? FileHandle(forReadingFrom: url) else { continue }
+      defer { try? file.close() }
+      guard let end = try? file.seekToEnd() else { continue }
+      let size = UInt64(window * 60 * 80 + 4096)
+      try? file.seek(toOffset: end > size ? end - size : 0)
+      guard let data = try? file.readToEnd() else { continue }
+      for line in String(decoding: data, as: UTF8.self).split(separator: "\n").dropFirst() {
+        let cols = line.split(separator: ",", maxSplits: 4)
+        guard cols.count == 5, let t = Double(cols[0]), t >= from,
+          let cpu = Double(cols[3]), (0...100).contains(cpu)
+        else { continue }
+        rows.append(Sample(date: t, cpu: cpu))
+      }
+      if let first = rows.first, first.date <= from + 8 { break }
+    }
+    return rows.sorted { $0.date < $1.date }
+  }
+}

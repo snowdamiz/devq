@@ -4,3 +4,7 @@ cd "$(dirname "$0")"
 sh build.sh
 /usr/bin/python3 tests/integration.py
 /usr/bin/python3 tests/install.py
+/usr/bin/python3 -I tests/tuning.py
+unset SDKROOT
+/usr/bin/xcrun --sdk macosx swiftc -target arm64-apple-macosx13.0 menu/Model.swift tests/MenuChecks.swift -o build/menu-checks
+build/menu-checks
