@@ -28,7 +28,10 @@ for entry in "$share" "$state" "$cli" "$plist"; do
 done
 sh build.sh
 mkdir -p "$(dirname "$cli")" "$(dirname "$plist")" "$share" "$state"
-cp -R src tests menu build.sh install.sh test.sh devq history.py agents.py tune.py README.md "$share/"
+cp -R src tests menu build.sh install.sh test.sh devq history.py agents.py tune.py "$share/"
+mkdir -p "$share/docs"
+cp docs/README.md "$share/docs/"
+cp docs/README.md "$share/README.md"
 /usr/bin/install -m 700 build/devqd "$share/devqd"
 /usr/bin/install -m 700 devq "$cli"
 "$share/devqd" defaults > "$state/policy"

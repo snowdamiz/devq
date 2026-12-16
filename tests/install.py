@@ -13,6 +13,9 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-") as tmp:
     state = home / ".local/state/devq"
     share = home / ".local/share/devq"
     cli = home / ".local/bin/devq"
+    # The menu opens this local file even when the source checkout is gone.
+    guide = Path("docs/README.md").read_bytes()
+    assert (share / "README.md").read_bytes() == (share / "docs/README.md").read_bytes() == guide
     path = home / "Library/LaunchAgents/local.devq.agent.plist"
     cfg = plistlib.loads(path.read_bytes())
     assert cfg["WorkingDirectory"] == str(state)

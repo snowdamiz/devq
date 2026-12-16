@@ -1,81 +1,27 @@
-# DevQ for Apple silicon
+# DevQ
 
-DevQ keeps a per-user queue for background work on a Mac. It watches new processes across projects. It can also show live CPU history, memory headroom, paging, scheduling delay and individual workers in a native macOS menu bar popover.
+Keep your Mac responsive while coding agents run builds and tests. DevQ queues heavy jobs when your Mac is under pressure and resumes them automatically.
 
-## Install on a new Mac
+## Install
 
-Use an Apple silicon Mac running macOS 13 or later with the Apple Command Line Tools, including Clang and Python 3. From the extracted DevQ folder in your normal login session, run
+Requires an Apple silicon Mac, macOS 13 or later, and Xcode Command Line Tools.
 
 ```sh
-sh test.sh
+git clone https://github.com/snowdamiz/devq.git
+cd devq
 sh install.sh
 sh menu/install.sh
-~/.local/bin/devq status
 ```
 
-The tests build locally, run a private queue with disposable workers and simulated pressure, then check installation in a temporary home. They use a small amount of real CPU and memory. The installer compiles for arm64, reads the machine's logical CPU count and physical RAM, creates a private state directory, and starts a LaunchAgent for the logged-in user. It does not use sudo or change your shell. It refuses to replace an existing installation or state directory.
+DevQ starts at login. Click **Q** in the menu bar to see what’s running.
 
-| Command | Result |
-| --- | --- |
-| `~/.local/bin/devq status` | Current load, queue, predictions and workers |
-| `~/.local/bin/devq preview` | About two seconds of read-only sampling, including light jobs |
-| `~/.local/bin/devq history 30` | Utilization, pressure and time spent waiting over the last 30 minutes |
-| `~/.local/bin/devq reload` | Validate and apply policy and optional profiles without releasing the queue |
-| `~/.local/bin/devq off` | Release held workers and disable the login service |
-| `~/.local/bin/devq on` | Start and enable the service |
+- **Waiting** shows why a job paused and how long it’s been waiting.
+- Click **Automatic** and choose **Manual** to set your own limits.
 
-Use the short command `devq` if `~/.local/bin` is already on your PATH. The source and controller live in `~/.local/share/devq`. The login item is `~/Library/LaunchAgents/local.devq.agent.plist`. All scheduler state lives in `~/.local/state/devq`.
+<p align="center">
+  <img src="docs/menu.png" width="270" alt="DevQ showing CPU history and three running jobs with sample data">
+  &nbsp;
+  <img src="docs/tuning.png" width="270" alt="Manual controls for load, swap, memory reserve and wake delay">
+</p>
 
-## Menu bar
-
-Choose the Q in the menu bar. Its number is the count of waiting workers. The menu follows the system appearance. It reads the local controller every two seconds. The graph shows the last 5, 15 or 60 minutes and leaves gaps during sleep. **Running** includes admitted and lower-priority workers. **Waiting** shows each hold's reason, position and duration. **Observed** shows heavy work left alone by the scheduler. Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load and the number of learned patterns.
-
-**Tune the queue** by clicking the mode button at bottom right. Choose **Manual** to edit thresholds, then **Apply**. Pace sets the point where DevQ starts spacing out new jobs. Hold sets the upper threshold. Load matters under CPU contention. Swap I/O is measured in MiB per second. Increasing the memory reserve leaves more room for other apps. Lowering the wake delay threshold makes the controller more sensitive to scheduling stalls.
-
-DevQ continues reacting to live measurements in both modes. Manual mode saves the previous automatic thresholds in `~/.local/state/devq/policy.automatic`. Reset copies them into the draft. Choose **Automatic** and apply to restore them and release the override. Automatic tuning tools should respect the marker, take an exclusive lock on `tuning.lock`, and recheck before writing. The menu refuses stale edits, requests a hot reload, checks acknowledgement, and attempts rollback on failure. It leaves worker priority and safety releases untouched.
-
-The menu is optional. On an existing DevQ 2 installation, run only `sh menu/install.sh` from this checkout. It builds locally for Apple silicon using the macOS SDK and Swift compiler, ad hoc signs `~/Applications/DevQ.app` and starts it on login via `~/Library/LaunchAgents/local.devq.menu.plist`. No administrator account is needed. The installer refuses to overwrite an existing menu installation. Quitting the menu leaves the queue running. Reopen the menu from Applications. To build without installing, use `sh menu/build.sh`. A separate Codex review schedule is not required or created.
-
-## Agent awareness
-
-On a new Mac, run `~/.local/bin/devq agents install` to add a short, removable guidance section to existing local agent profiles. Use `devq agents status` to check coverage or `devq agents remove` to remove the unmodified sections. Re-run the installer for newly added profiles. It recognizes the standard Codex profile, T3 Codex accounts, Claude profiles, Gemini, Amp and OpenCode. It respects existing OpenCode fallback to global Claude instructions. It skips symlinks, shared files and modified DevQ sections. No repository edits or shell hooks are needed.
-
-Agents that read this guidance should use `devq run -- COMMAND [ARGS...]` for long checks and builds when compatible with the original task. For example, `devq run -- make test` runs the original command in the caller's directory and preserves its standard input, standard output and exit status. The wrapper checks its own process tree. While DevQ holds a worker it emits a notice on stderr with the PID, position, wait and reason. It repeats a reminder every 20 seconds while waiting and reports when the hold clears. Multiple held workers share a notice for the first one. Use a direct command and a separate query when exact stderr matters. For buffered tools the agent may see messages only when the tool returns.
-
-- `devq why PID` checks the command and its descendants. Use a local process ID, which can differ from the tool's session identifier.
-- `devq why` lists all current holds. A hold on another command does not explain a delay in yours.
-- `devq why --json [PID]` returns `waiting`, `clear` or `unknown` and an array of workers. Exit code 3 means the local data is missing, stale or invalid. A clear result only rules out a confirmed DevQ hold at that instant.
-- For a confirmed hold, let the original job resume. Avoid a duplicate launch. External timeouts keep counting. If the worker still appears stuck after release, investigate its progress normally.
-
-The scheduler publishes a private snapshot of current holds using numeric identities, monotonic timestamps, positions and reasons. Queries verify controller and worker start times and the worker's stopped state. There is no persistent per-command log. DevQ does not inject output into commands launched directly. Existing conversations may retain the instructions they loaded at startup. Support depends on the agent reading and following its local guidance.
-
-## How jobs enter the queue
-
-DevQ checks the current account roughly five times per second. A noninteractive shell, an agent parent, or a headless runner capturing its child's output through a pipe can establish batch work. There is no list of required projects, commands, languages or test frameworks. A weaker match can get lower priority only. DevQ uses worker CPU time and physical footprint to detect expensive jobs. The starting threshold is half a CPU core sustained over a short moving average, or a footprint of 1/64 of physical RAM.
-
-An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ briefly suspends eligible new leaf processes individually with SIGSTOP. It releases them in arrival order with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
-
-DevQ measures CPU use, one-minute load, wired and reclaimable memory, macOS memory pressure, swap space, the rate of swap reads and writes, and excess wake-up delay of a 50 ms timer. Timer delay is a scheduling proxy for responsiveness. It cannot measure what a person sees on screen. Full CPU use alone is fine. Busy CPUs with rising backlog, sustained swapping, shrinking cache under warning pressure, or wake delays reduce the admission budget and increase time between starts. Critical memory pressure closes ordinary admission. The controller re-evaluates the queue each pass. There is no fixed job count.
-
-The initial budget is physical RAM less wired memory and a reserve. DevQ charges current worker footprints including held jobs. New jobs can reserve an estimated peak. The estimate falls toward actual use as a run progresses. Predictions of CPU demand affect spacing during contention. Existing work and session-like processes count only at actual usage. System-wide readings reflect pressure from apps and other accounts even when DevQ cannot control their processes.
-
-## Protections and limits
-
-* DevQ skips controlling terminals, recognized agent sessions, interactive apps, shells, traced tasks, already stopped processes and common service or watch modes. Existing work, parents and detected socket owners are accounted for without being suspended. DevQ never sends termination signals to workers.
-* New tools and agents use structural detection. No observer can reliably distinguish every custom headless session from a batch job. Add an unfamiliar session executable to the optional `agents` file before using it if you want an explicit exclusion. A separate browser or project lock continues to operate.
-* This is best-effort admission control. Short commands can finish between readings, a worker may allocate memory during observation, and pausing a process does not free its memory. A job can hold a lock while waiting. External timeouts keep running. Existing work, GUI and terminal jobs, other users and the contents of VMs can bypass admission.
-* After four minutes waiting, a safety release is possible even under pressure, with at least four seconds between starts while it applies. The controller checks owner, PID, start time and executable identity. It journals held workers for recovery on restart. Turning it off releases holds. Already lowered priorities remain until those jobs exit.
-
-## Local learning and optional hints
-
-DevQ learns peak CPU, peak memory and running duration for resource-intensive leaf jobs it observes from launch through exit. It excludes time spent waiting. It raises estimates on new peaks and reduces them gradually after lighter runs. It retains up to 1,024 patterns and discards entries older than 30 days when loading. Predictions are keyed by an installation-specific keyed hash of executable and argument structure. Similar invocations may share an estimate.
-
-The local `patterns` file records numeric estimates, counts, timestamps and hashed keys. DevQ inspects command arguments locally. It does not log command lines or environments. The latest status includes executable names. The summary log `history.csv` contains aggregate measurements about every four seconds. It rotates at 2 MiB and keeps one previous segment. Create the file `no-history` in the state directory to pause aggregate logging. This is separate from workload learning. No network service or scheduled account review is installed by this package.
-
-No profiles are required. In the state directory, an optional `profiles` file accepts one executable basename, peak MiB and CPU cores per line, separated by spaces. For example, an entry for a measured compiler could be `example-compiler 3072 2`. Learned predictions take precedence. The optional `agents` file accepts one extra session executable basename per line, protecting that executable and recognizing its children. Use simple names without spaces. Run `devq reload` after changes.
-
-## Calibration
-
-Each fresh installation starts with ratios derived from observations on one Apple silicon Mac. The generated `policy` shows local thresholds. Load thresholds scale with CPU count, swap rates with RAM, and the reserve starts at 11.9% of RAM. The initial wake delay threshold is 5.6 ms. These are starting estimates. The controller adapts admission continuously to live measurements. The exact slowdown boundary varies with the Mac and other applications.
-
-For manual tuning, compare healthy and slow periods in `devq history 30`. Check whether an idle CPU actually coincided with waiting work, memory headroom and low swap traffic. Change one setting at a time, keep a copy of the previous policy and run `devq reload`. Compare `policy` with `applied` and check fresh samples. The `safety` and `nice` settings apply at service startup only.
+[Set up agent notifications](docs/README.md#agent-awareness) · [Terminal commands](docs/README.md#terminal-commands) · [Full guide](docs/README.md)
