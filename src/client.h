@@ -142,7 +142,8 @@ static int run_command(const char *path, char **cmd) {
   }
   int status;
   double next = 0, started = 0;
-  bool reported = false;
+  bool reported = false, unavailable = false;
+  Notice announced = {0};
   while (1) {
     pid_t result = waitpid(child, &status, WNOHANG);
     if (result == child)
@@ -160,10 +161,21 @@ static int run_command(const char *path, char **cmd) {
     }
     int n = read_waits(path, child);
     double t = mono();
-    if (n > 0 && (!reported || t >= next)) {
+    if (n < 0 && reported && !unavailable) {
+      fprintf(stderr,
+              "[DevQ] Queue data unavailable. Recheck devq why %d before drawing "
+              "conclusions. Keep the original command.\n",
+              child);
+      fflush(stderr);
+      unavailable = true;
+    }
+    if (n > 0 && (!reported || unavailable || t >= next || announced.pid != notices[0].pid ||
+                  announced.birth != notices[0].birth)) {
       Notice a = notices[0];
       if (!reported)
         started = a.since;
+      announced = a;
+      unavailable = false;
       fprintf(stderr,
               "[DevQ] PID %d queued #%d for %.1fs (%s). Automatic resume. Keep waiting and do not "
               "retry.\n",
@@ -176,6 +188,7 @@ static int run_command(const char *path, char **cmd) {
               t - started);
       fflush(stderr);
       reported = false;
+      unavailable = false;
     }
     struct timespec pause = {.tv_nsec = 150000000};
     if (kq < 0)
@@ -197,7 +210,22 @@ static int client_main(const char *state, int argc, char **argv) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof(path), "%s/waiting", state) >= (int)sizeof(path))
     return 2;
+  if (argc >= 2 && IS(argv[1], "-h", "--help")) {
+    if (EQ(argv[0], "run"))
+      puts("devq run -- COMMAND [ARGS...]\n"
+           "Run the command once. DevQ reports queue holds and releases on stderr.\n"
+           "A hold resumes automatically. External deadlines keep running.\n"
+           "Example: devq run -- make test");
+    else
+      puts("devq why [--json] [PID]\n"
+           "Use your command's local process ID, never a tool session ID.\n"
+           "Omit PID to list holds across this account. Match the worker to your command.\n"
+           "A clear result does not prove progress. Unknown data returns exit code 3.");
+    return 0;
+  }
   if (EQ(argv[0], "run")) {
+    if (argc > 1 && argv[1][0] == '-' && !EQ(argv[1], "--"))
+      goto usage;
     int offset = argc > 1 && EQ(argv[1], "--") ? 2 : 1;
     if (argc > offset)
       return run_command(path, argv + offset);
@@ -216,11 +244,27 @@ static int client_main(const char *state, int argc, char **argv) {
         goto usage;
       root = (int)pid;
     }
-    int n = read_waits(path, root);
+    /* Check both ends of the read. An exited process, an inaccessible one
+       or a PID recycled mid-query cannot establish a clear queue. */
+    struct proc_bsdinfo before = {0}, after;
+    bool exists = !root || info(root, &before);
+    int n = exists ? read_waits(path, root) : -1;
+    if (root && (!exists || !info(root, &after) || birthof(&before) != birthof(&after))) {
+      if (json)
+        printf("{\"state\":\"unknown\",\"root_pid\":%d,\"workers\":[],"
+               "\"reason\":\"pid_unavailable\"}\n",
+               root);
+      else
+        printf("DevQ cannot verify PID %d. It may have exited or be inaccessible. "
+               "Check the local PID, not a tool session ID. Run devq why to list holds.\n",
+               root);
+      return 3;
+    }
     show_waits(n, json, root);
     return n < 0 ? 3 : 0;
   }
 usage:
-  fprintf(stderr, "Usage: devq why [--json] [PID] | devq run -- command [args...]\n");
+  fprintf(stderr, "Usage: devq why [--json] [PID] | devq run -- command [args...]\n"
+                  "PID must be a local process ID, never a tool session ID.\n");
   return 2;
 }

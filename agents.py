@@ -1,5 +1,6 @@
 """Manage only DevQ's instruction block in existing per-user agent homes."""
 import os
+import hashlib
 from pathlib import Path
 import stat
 import sys
@@ -8,12 +9,17 @@ import tempfile
 HOME = Path.home().resolve()
 START = b"<!-- devq:begin -->"
 END = b"<!-- devq:end -->"
+PREVIOUS = "75b7de4837b487601f03b036b5837484d811f18f79d33c174a7e08372dd619bf"
 GUIDE = b"""<!-- devq:begin -->
 ## Local Mac workload queue
 
-DevQ can temporarily pause heavy background workers. For long builds, checks and tests, use `~/.local/bin/devq run -- COMMAND [ARGS...]` when available and compatible with the requested command, permissions and output format. This adds queue notices to stderr. Keep exact commands and raw streams intact when required.
+DevQ can pause heavy background workers. For long builds, checks and tests use `~/.local/bin/devq run -- COMMAND [ARGS...]` once, when compatible with the requested command and permissions. It reports waits and releases on stderr. Preserve exact commands and raw streams when required.
 
-Before treating silent work as hung or retrying, run `~/.local/bin/devq why PID` with the local process ID of the command or its parent. It checks descendants too. If the PID is unknown, use `~/.local/bin/devq why` and match the worker to your process tree. Never infer a hold from unrelated workers. For a confirmed hold, keep the original invocation, allow for queue time and recheck. DevQ resumes it automatically. External deadlines still apply. Do not bypass the queue or launch duplicates. If the hold clears or data is unavailable, check actual progress.
+Before retrying silent work, check `~/.local/bin/devq why PID` with the command's local PID or its dedicated wrapper PID. Never use a tool session ID or a shared agent PID. Without a PID, use `~/.local/bin/devq why` and match the worker to your command.
+
+- Waiting on your worker means keep polling the original invocation. DevQ resumes it automatically. External deadlines still apply.
+- Clear only means no hold was confirmed. Check actual progress before diagnosing a hang.
+- Unknown means recheck the PID and `~/.local/bin/devq status`. Never bypass the queue or start a duplicate because of a timeout or another job's hold.
 <!-- devq:end -->
 """
 
@@ -50,13 +56,21 @@ def manage(path, action):
             return "skipped shared or unowned file"
     old = path.read_bytes() if exists else b""
     if START in old or END in old:
-        if old.count(START) != 1 or old.count(END) != 1 or GUIDE not in old:
+        if old.count(START) != 1 or old.count(END) != 1:
             return "skipped manually edited section"
-        if action != "remove":
-            return "installed"
-        # Remove the two separating line breaks only when added with our section.
-        block = b"\n\n" + GUIDE
-        new = old.replace(block if block in old else GUIDE, b"", 1)
+        # Upgrade only our exact prior bytes. Preserve all surrounding instructions.
+        section = old[old.index(START):old.index(END) + len(END) + 1]
+        if section != GUIDE and hashlib.sha256(section).hexdigest() != PREVIOUS:
+            return "skipped manually edited section"
+        if action == "status":
+            return "installed" if section == GUIDE else "update available"
+        if action == "install":
+            if section == GUIDE:
+                return "installed"
+            new = old.replace(section, GUIDE, 1)
+        else:
+            block = b"\n\n" + section
+            new = old.replace(block if block in old else section, b"", 1)
     else:
         if action != "install":
             return "absent"
@@ -69,7 +83,7 @@ def manage(path, action):
         if exists:
             if path.is_symlink() or path.stat().st_ino != st.st_ino or path.read_bytes() != old:
                 return "skipped concurrent edit"
-            if new or old != GUIDE:
+            if new or old != section:
                 os.replace(tmp, path)
             else:
                 path.unlink()

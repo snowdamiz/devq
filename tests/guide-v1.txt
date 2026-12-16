@@ -1,0 +1,7 @@
+<!-- devq:begin -->
+## Local Mac workload queue
+
+DevQ can temporarily pause heavy background workers. For long builds, checks and tests, use `~/.local/bin/devq run -- COMMAND [ARGS...]` when available and compatible with the requested command, permissions and output format. This adds queue notices to stderr. Keep exact commands and raw streams intact when required.
+
+Before treating silent work as hung or retrying, run `~/.local/bin/devq why PID` with the local process ID of the command or its parent. It checks descendants too. If the PID is unknown, use `~/.local/bin/devq why` and match the worker to your process tree. Never infer a hold from unrelated workers. For a confirmed hold, keep the original invocation, allow for queue time and recheck. DevQ resumes it automatically. External deadlines still apply. Do not bypass the queue or launch duplicates. If the hold clears or data is unavailable, check actual progress.
+<!-- devq:end -->

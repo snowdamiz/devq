@@ -191,11 +191,17 @@ static void collect(void) {
     if (pid <= 1 || pid == getpid() || p->kp_proc.p_stat == SZOMB)
       continue;
 #ifdef LAB
-    if (p->kp_eproc.e_ppid != getppid()) {
-      struct kinfo_proc *parent = lookup(p->kp_eproc.e_ppid);
-      if (!parent || parent->kp_eproc.e_ppid != getppid())
-        continue;
+    /* Tests may launch a command through a wrapper and nested shell.
+       Keep discovery inside the test harness's tree and sandbox. */
+    pid_t ancestor = p->kp_eproc.e_ppid;
+    for (int depth = 0; ancestor > 1 && ancestor != getppid() && depth < 8; depth++) {
+      struct kinfo_proc *parent = lookup(ancestor);
+      if (!parent)
+        break;
+      ancestor = parent->kp_eproc.e_ppid;
     }
+    if (ancestor != getppid())
+      continue;
 #endif
     Job *old = find(prev, np, pid);
     if (!old && (p->kp_eproc.e_ppid <= 1 || protected_name(p->kp_proc.p_comm)))

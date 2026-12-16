@@ -6,6 +6,21 @@ id="local.devq.agent"
 domain="gui/$(/usr/bin/id -u)"
 plist="$HOME/Library/LaunchAgents/$id.plist"
 case "${1:-}" in
+  help|-h|--help)
+    cat <<'HELP'
+devq status                     Show the live scheduler and workers
+devq run -- COMMAND [ARGS...]   Run once with queue notices on stderr
+devq why [--json] [PID]         Check holds on a local PID and its descendants
+devq history [minutes]          Summarize recent load and waiting
+devq agents [status|install|remove]
+devq preview | reload | on | off
+
+Use a local process ID, never a tool session ID. Run devq why without a PID
+to list holds. Match the worker to your own command before deciding to wait.
+HELP
+    exit 0 ;;
+esac
+case "${1:-}" in
   why|run) exec "$d/devqd" client "$state" "$@" ;;
   agents) exec /usr/bin/python3 "$d/agents.py" "${2:-status}" ;;
 esac
