@@ -19,7 +19,7 @@ The tests build locally, run a private queue with disposable workers and simulat
 
 | Command | Result |
 | --- | --- |
-| `~/.local/bin/devq status` | Current load, queue, predictions and workers |
+| `~/.local/bin/devq status` | Current load, queue, predictions and workers. Exit 3 means the report is stale or unavailable. |
 | `~/.local/bin/devq preview` | About two seconds of read-only sampling, including light jobs |
 | `~/.local/bin/devq history 30` | Utilization, pressure and time spent waiting over the last 30 minutes |
 | `~/.local/bin/devq reload` | Validate and apply policy and optional profiles without releasing the queue |
@@ -47,9 +47,11 @@ On a new Mac, run `~/.local/bin/devq agents install` to add a short, removable g
 Agents that read this guidance should use `devq run -- COMMAND [ARGS...]` for long checks and builds when compatible with the original task. For example, `devq run -- make test` runs the original command in the caller's directory and preserves its standard input, standard output and exit status. The wrapper checks its own process tree. While DevQ holds a worker it emits a notice on stderr with the PID, position, wait and reason. It repeats a reminder every 20 seconds while waiting and reports when the hold clears. If several workers wait, the wrapper announces the first and updates the notice when that worker changes. Once a hold is announced, a loss of queue data gets a separate warning. Use a direct command and a separate query when exact stderr matters. For buffered tools the agent may see messages only when the tool returns.
 
 - `devq why PID` checks the command and its descendants. Use the local PID of the command or its own wrapper. A tool session ID is a different identifier, and a shared parent can include unrelated jobs.
-- `devq why` lists all current holds. A hold on another command does not explain a delay in yours.
+- `devq why` lists all current holds. Confirm the worker belongs to your command with a PID or parent lookup before attributing a delay to DevQ.
 - `devq why --json [PID]` returns `waiting`, `clear` or `unknown` and an array of workers. Exit code 3 means the query could not be verified. A missing, inaccessible or changed PID returns `unknown` with `reason: pid_unavailable`. Check the PID and `devq status`. A clear result only rules out a confirmed DevQ hold at that instant.
 - For a confirmed hold, let the original job resume. Avoid a duplicate launch. External timeouts keep counting. If the worker still appears stuck after release, investigate its progress normally.
+
+When a caller cancels the wrapper, it forwards that signal to verified descendants in the child’s process group and then to the child. It checks for surviving work and warns on stderr. Detached processes and tools that ignore signals may survive. Confirm that the original work ended before retrying.
 
 The scheduler publishes a private snapshot of current holds using numeric identities, monotonic timestamps, positions and reasons. Queries verify controller and worker start times and the worker's stopped state. There is no persistent per-command log. DevQ does not inject output into commands launched directly. Existing conversations may retain the instructions they loaded at startup. Support depends on the agent reading and following its local guidance.
 
@@ -57,7 +59,7 @@ The scheduler publishes a private snapshot of current holds using numeric identi
 
 DevQ checks the current account roughly five times per second. A noninteractive shell, an agent parent, or a headless runner capturing its child's output through a pipe can establish batch work. There is no list of required projects, commands, languages or test frameworks. A weaker match can get lower priority only. DevQ uses worker CPU time and physical footprint to detect expensive jobs. The starting threshold is half a CPU core sustained over a short moving average, or a footprint of 1/64 of physical RAM.
 
-An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ briefly suspends eligible new leaf processes individually with SIGSTOP. It releases them in arrival order with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
+An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. DevQ compares birth times with the previous successful scan so a delay in sampling preserves eligibility for new work. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ briefly suspends eligible new leaf processes individually with SIGSTOP. It releases them in arrival order with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
 
 DevQ measures CPU use, one-minute load, wired and reclaimable memory, macOS memory pressure, swap space, the rate of swap reads and writes, and excess wake-up delay of a 50 ms timer. Timer delay is a scheduling proxy for responsiveness. It cannot measure what a person sees on screen. Full CPU use alone is fine. Busy CPUs with rising backlog, sustained swapping, shrinking cache under warning pressure, or wake delays reduce the admission budget and increase time between starts. Critical memory pressure closes ordinary admission. The controller re-evaluates the queue each pass. There is no fixed job count.
 
@@ -65,10 +67,10 @@ The initial budget is physical RAM less wired memory and a reserve. DevQ charges
 
 ## Protections and limits
 
-* DevQ skips controlling terminals, recognized agent sessions, interactive apps, shells, traced tasks, already stopped processes and common service or watch modes. Existing work, parents and detected socket owners are accounted for without being suspended. DevQ never sends termination signals to workers.
+* DevQ skips controlling terminals, recognized agent sessions, interactive apps, shells, traced tasks, already stopped processes and common service or watch modes. Existing work, parents and detected socket owners are accounted for without being suspended. The scheduler only pauses and resumes workers. The command wrapper forwards a caller’s cancellation.
 * New tools and agents use structural detection. No observer can reliably distinguish every custom headless session from a batch job. Add an unfamiliar session executable to the optional `agents` file before using it if you want an explicit exclusion. A separate browser or project lock continues to operate.
 * This is best-effort admission control. Short commands can finish between readings, a worker may allocate memory during observation, and pausing a process does not free its memory. A job can hold a lock while waiting. External timeouts keep running. Existing work, GUI and terminal jobs, other users and the contents of VMs can bypass admission.
-* After four minutes waiting, a safety release is possible even under pressure, with at least four seconds between starts while it applies. The controller checks owner, PID, start time and executable identity. It journals held workers for recovery on restart. Turning it off releases holds. Already lowered priorities remain until those jobs exit.
+* After four minutes waiting, a safety release is possible even under pressure, with at least four seconds between starts while it applies. The controller checks owner, PID, start time and executable identity. It records held workers for recovery on restart. A worker’s process start time and executable UUID still identify it if the file moves or disappears. Unverified releases stay in the journal for recovery. Turning DevQ off reports a recovery error if any holds remain unresolved. Already lowered priorities remain until those jobs exit.
 
 ## Local learning and optional hints
 

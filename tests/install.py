@@ -47,13 +47,15 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-") as tmp:
     (alternate.parent/".claude.json").write_text("{}")
     legacy = Path("tests/guide-v1.txt").read_bytes()
     regular.write_bytes(b"original\n\n\n" + legacy)
-    assert agents("status").count("update available") == 1
-    override.write_bytes(b"preserve")
+    previous = Path("tests/guide-v2.txt").read_bytes()
+    override.write_bytes(b"preserve\n\n" + previous)
+    assert agents("status").count("update available") == 2
     assert agents("install").count("installed") == 4
     assert agents("install").count("installed") == 4
     for f in [regular, override, rules, alternate]:
         assert f.read_bytes().count(b"devq run") == 1
         assert b"devq why PID" in f.read_bytes()
+        assert b"surviving workers" in f.read_bytes() and previous not in f.read_bytes()
     assert b"tool session ID" in regular.read_bytes() and legacy not in regular.read_bytes()
     print("PASS exact prior guidance upgraded with unrelated instructions preserved")
     assert regular.read_bytes().startswith(b"original\n\n\n<!-- devq")

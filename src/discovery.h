@@ -8,7 +8,7 @@ static bool info(pid_t p, struct proc_bsdinfo *b) {
   return p > 1 && proc_pidinfo(p, PROC_PIDTBSDINFO, 0, b, sizeof(*b)) == (int)sizeof(*b) &&
          b->pbi_uid == getuid() && b->pbi_ruid == getuid() && b->pbi_status != SZOMB;
 }
-static bool same(Job *j, struct proc_bsdinfo *b) {
+static bool same(const Job *j, struct proc_bsdinfo *b) {
   char path[PROC_PIDPATHINFO_MAXSIZE];
   return info(j->pid, b) && birthof(b) == j->birth &&
          proc_pidpath(j->pid, path, sizeof(path)) > 0 && tag(path, strlen(path)) == j->image;

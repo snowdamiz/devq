@@ -60,6 +60,14 @@ static void test_host(double n, double mem) {
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
+  uint64_t second = (uint64_t)(1 / tickSeconds);
+  firstScan = second;
+  previousScan = 4 * second;
+  assert(!fresh_worker(firstScan - 1, firstScan + 1));
+  assert(!fresh_worker(previousScan - 1, 7 * second));
+  assert(fresh_worker(previousScan - 1, previousScan + second / 2));
+  assert(fresh_worker(previousScan + 1, 7 * second));
+  puts("PASS startup exclusion, fork and exec across scans, delayed discovery");
   now = 100;
   test_host(4, 8192);
   test_host(8, 16384);

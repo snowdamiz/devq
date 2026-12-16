@@ -46,17 +46,45 @@ static bool in_tree(int pid, int root) {
   }
   return false;
 }
+static bool live_owner(pid_t owner, uint64_t birth, double stamp) {
+  struct proc_bsdinfo b;
+  double age = mono() - stamp;
+  return age >= -.01 && age < 7 && info(owner, &b) && birthof(&b) == birth;
+}
+
+/* Read and validate the same open file, even if the writer publishes a newer one. */
+static int show_status(void) {
+  FILE *f = fopen("status", "r");
+  struct stat st;
+  int owner;
+  uint64_t birth;
+  double stamp;
+  if (f && !fstat(fileno(f), &st) && fabs(difftime(time(NULL), st.st_mtime)) < 7 &&
+      fscanf(f, "DevQ 2  [%d %llu %lf]", &owner, &birth, &stamp) == 3 &&
+      live_owner(owner, birth, stamp)) {
+    fputs("DevQ 2", stdout);
+    char line[1024];
+    while (fgets(line, sizeof(line), f))
+      fputs(line, stdout);
+    bool ok = !ferror(f);
+    fclose(f);
+    return ok ? 0 : 3;
+  }
+  if (f)
+    fclose(f);
+  puts("DevQ status unavailable. No fresh report from a live controller. Recheck devq why.");
+  return 3;
+}
+
 static int read_waits(const char *path, int root) {
   FILE *f = fopen(path, "r");
   if (!f)
     return -1;
   int count = 0, owner, total;
   uint64_t birth;
-  double stamp, t = mono();
-  struct proc_bsdinfo b;
+  double stamp;
   if (fscanf(f, "v1 %d %llu %lf %d", &owner, &birth, &stamp, &total) != 4 ||
-      !(t - stamp >= -.01 && t - stamp < 7) || total < 0 || total > MAXJ || !info(owner, &b) ||
-      birthof(&b) != birth)
+      total < 0 || total > MAXJ || !live_owner(owner, birth, stamp))
     goto invalid;
   for (int i = 0; i < total; i++) {
     Notice a;
@@ -64,11 +92,14 @@ static int read_waits(const char *path, int root) {
         a.pid <= 1 || a.reason <= READY || a.reason >= REASONS || a.position != i + 1 ||
         !(a.since > 0 && a.since <= stamp))
       goto invalid;
-    if (!info(a.pid, &b) || birthof(&b) != a.birth || b.pbi_status != SSTOP ||
-        (b.pbi_flags & PROC_FLAG_TRACED))
+    if (!in_tree(a.pid, root))
       continue;
-    if (in_tree(a.pid, root))
-      notices[count++] = a;
+    enum HoldState state = process_state(a.pid, a.birth);
+    if (state == GONE || state == RUNNING)
+      continue;
+    if (state == UNVERIFIED || a.reason == RELEASE_PENDING)
+      goto invalid;
+    notices[count++] = a;
   }
   fclose(f);
   return count;
@@ -81,10 +112,12 @@ static void show_waits(int n, bool json, int root) {
   if (json)
     printf("{\"state\":\"%s\",\"root_pid\":%d,\"workers\":[", state, root);
   else if (n < 0)
-    puts("DevQ has no fresh queue data. Check devq status.");
+    puts("DevQ cannot verify the queue or a pending release. Check devq status.");
   else if (!n)
     puts(root ? "DevQ has no confirmed hold for this PID or its descendants."
               : "DevQ has no confirmed holds.");
+  if (n > 0 && !json && !root)
+    puts("Account-wide holds. Check devq why PID on your own command before attributing a delay.");
   for (int i = 0; i < n; i++) {
     Notice a = notices[i];
     double elapsed = fmax(0, mono() - a.since);
@@ -104,6 +137,78 @@ static void show_waits(int n, bool json, int root) {
    unmodified, including working directory, process group and file descriptors. */
 static volatile sig_atomic_t cancel_signal;
 static void requested_cancel(int sig) { cancel_signal = sig; }
+/* Snapshot descendants while the immediate child is still ours. Deliver a
+   caller's cancellation from leaves to root, without signalling shared groups. */
+typedef struct {
+  pid_t pid;
+  uint64_t birth;
+  int depth;
+} Child;
+static Child cancelling[MAXJ];
+static int cancellingCount;
+
+static void cancel_tree(pid_t child, int sig) {
+  pid_t group = getpgid(child);
+  int maxDepth = 0;
+  bool partial = snapshot() != 0;
+  if (!partial) {
+    for (unsigned i = 0; i < count; i++) {
+      pid_t pid = procs[i].kp_proc.p_pid, parent = procs[i].kp_eproc.e_ppid;
+      int depth = 1;
+      while (parent > 1 && parent != child && depth < 96) {
+        struct kinfo_proc *p = lookup(parent);
+        if (!p)
+          break;
+        parent = p->kp_eproc.e_ppid;
+        depth++;
+      }
+      if (parent != child)
+        continue;
+      struct proc_bsdinfo b;
+      if (!info(pid, &b) || cancellingCount >= MAXJ) {
+        partial = true;
+        continue;
+      }
+      cancelling[cancellingCount++] = (Child){pid, birthof(&b), depth};
+      if (depth > maxDepth)
+        maxDepth = depth;
+    }
+  }
+  for (int depth = maxDepth; depth; depth--) {
+    for (int i = 0; i < cancellingCount; i++) {
+      Child c = cancelling[i];
+      struct proc_bsdinfo b;
+      if (c.depth == depth && group > 1 && getpgid(c.pid) == group && in_tree(c.pid, child) &&
+          info(c.pid, &b) && birthof(&b) == c.birth && !(b.pbi_flags & PROC_FLAG_TRACED))
+        kill(c.pid, sig);
+    }
+  }
+  kill(child, sig);
+  if (partial)
+    fprintf(stderr, "[DevQ] Could not verify every descendant. Check for surviving work before retrying.\n");
+}
+
+static void check_cancelled(void) {
+  double deadline = mono() + 1.5;
+  while (cancellingCount) {
+    int left = 0;
+    for (int i = 0; i < cancellingCount; i++) {
+      Child c = cancelling[i];
+      if (process_state(c.pid, c.birth) != GONE)
+        cancelling[left++] = c;
+    }
+    cancellingCount = left;
+    if (!left)
+      break;
+    if (mono() >= deadline) {
+      fprintf(stderr, "[DevQ] Cancellation incomplete. Check PID %d for surviving work. Do not retry.\n",
+              cancelling[0].pid);
+      break;
+    }
+    usleep(30000);
+  }
+}
+
 static int run_command(const char *path, char **cmd) {
   sigset_t forwarding, saved;
   sigemptyset(&forwarding);
@@ -154,10 +259,9 @@ static int run_command(const char *path, char **cmd) {
       return 125;
     }
     if (cancel_signal) {
-      /* Only forward a caller's request to our own unreaped child. */
       int sig = cancel_signal;
       cancel_signal = 0;
-      kill(child, sig);
+      cancel_tree(child, sig);
     }
     int n = read_waits(path, child);
     double t = mono();
@@ -196,6 +300,7 @@ static int run_command(const char *path, char **cmd) {
     else
       kevent(kq, NULL, 0, &ev, 1, &pause);
   }
+  check_cancelled();
   if (reported)
     fprintf(stderr, "[DevQ] Command ended after a queue hold. Check its exit status.\n");
   if (WIFSIGNALED(status)) {
@@ -210,6 +315,8 @@ static int client_main(const char *state, int argc, char **argv) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof(path), "%s/waiting", state) >= (int)sizeof(path))
     return 2;
+  if (argc == 1 && EQ(argv[0], "status"))
+    return show_status();
   if (argc >= 2 && IS(argv[1], "-h", "--help")) {
     if (EQ(argv[0], "run"))
       puts("devq run -- COMMAND [ARGS...]\n"

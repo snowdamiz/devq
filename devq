@@ -28,14 +28,19 @@ cd "$state"
 running() { /bin/launchctl print "$domain/$id" >/dev/null 2>&1; }
 case "${1:-status}" in
  status)
-   if running; then
-     if [ -f status ]; then cat status; else echo 'Starting or restarting. Run devq status again shortly.'; fi
-   else echo "DevQ is off."; fi ;;
+   if running || [ -f status ]; then exec "$d/devqd" client "$state" status; fi
+   echo "DevQ is off." ;;
  off)
    /bin/launchctl disable "$domain/$id"
    if running; then /bin/launchctl bootout "$domain/$id"; fi
    n=0
-   while ! "$d/devqd" recover; do n=$((n+1)); if [ "$n" -ge 40 ]; then echo "Controller is still shutting down." >&2; exit 1; fi; sleep .15; done
+   until "$d/devqd" recover; do
+     rc=$?
+     if [ "$rc" -ne 3 ]; then echo "Recovery incomplete. Check the hold journal." >&2; exit "$rc"; fi
+     n=$((n+1))
+     if [ "$n" -ge 40 ]; then echo "Controller is still shutting down." >&2; exit 1; fi
+     sleep .15
+   done
    echo 'DevQ is off. Waiting workers have been released.' ;;
  on)
    /bin/launchctl enable "$domain/$id"

@@ -31,8 +31,15 @@ static void status(FILE *out, Meter m) {
     else
       active++;
   }
-  fprintf(out, "%s  %s   %.0f CPUs, %.1f GiB RAM\n", dry ? "Preview" : "DevQ 2", when, cores,
-          m.ram / 1024);
+  if (dry) {
+    fputs("Preview", out);
+  } else {
+    struct proc_bsdinfo owner;
+    if (!info(getpid(), &owner))
+      return;
+    fprintf(out, "DevQ 2  [%d %llu %.6f]", getpid(), birthof(&owner), now);
+  }
+  fprintf(out, "  %s   %.0f CPUs, %.1f GiB RAM\n", when, cores, m.ram / 1024);
   fprintf(out,
           "CPU %.1f%%   Load %.2f   Swap I/O %.1f MiB/s   Swap used %.1f GiB   Wake delay %.1f ms  "
           " VM pressure %d\n",

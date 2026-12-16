@@ -1,5 +1,6 @@
 """Agent-facing CLI contract. All workers and status files belong to this test."""
 from pathlib import Path
+from cleanup import stop_fixture
 import json
 import os
 import shutil
@@ -120,9 +121,6 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-agents-") as tmp:
         print("PASS both original commands resume exactly once and preserve output and exit status")
     finally:
         (state / "finish").touch()
-        if controller.poll() is None:
-            controller.terminate()
-        controller.wait(timeout=3)
         for p in jobs:
-            if p.poll() is None:
-                p.wait(timeout=3)
+            stop_fixture(p)
+        stop_fixture(controller)

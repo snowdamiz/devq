@@ -75,14 +75,14 @@ typedef struct {
 } Pattern;
 typedef struct {
   pid_t pid, ppid;
-  uint64_t birth, image, key;
+  uint64_t birth, image, key, instance;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU;
   enum Delay delay;
   int position;
   bool eligible, held, active, observing, child, priority, priorityOnly, material;
-  bool guarded, learnable, seeded, learned, wasParent, seen;
+  bool guarded, learnable, seeded, learned, wasParent, seen, pending;
 } Job;
 
 static Config cfg;

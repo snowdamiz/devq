@@ -1,3 +1,4 @@
+from cleanup import stop_fixture
 import os,sys,tempfile,subprocess as sp,signal,shutil,time,pty,fcntl,termios,csv,json
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
@@ -192,7 +193,6 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-') as tmp:
     ok('validated hot reload, rejected malformed settings and aggregate history')
  finally:
     for p in reversed(children):
-        if p.poll() is None:p.kill()
-        p.wait(timeout=3)
+        stop_fixture(p)
         if hasattr(p,'terminal'):os.close(p.terminal)
     os.chdir(root)

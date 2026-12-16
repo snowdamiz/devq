@@ -1,5 +1,13 @@
-/* Only a tracked process can be released. Revalidate owner, creation time,
-   and a digest of the executable path before any control operation. */
+/* A pathname is useful before stopping a worker. Once stopped, its file
+   can disappear. Bind recovery to the process lifetime and executable UUID. */
+static uint64_t instance_tag(pid_t pid) {
+  struct rusage_info_v2 r = {0};
+  if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) || !r.ri_proc_start_abstime)
+    return 0;
+  uint64_t identity[3] = {r.ri_proc_start_abstime, 0, 0};
+  memcpy(identity + 1, r.ri_uuid, sizeof(r.ri_uuid));
+  return tag(identity, sizeof(identity));
+}
 static bool journalDirty;
 static bool journal(void) {
   if (dry)
@@ -10,37 +18,91 @@ static bool journal(void) {
     return false;
   for (int i = 0; i < nj; i++)
     if (jobs[i].held)
-      fprintf(f, "%d %llu %016llx\n", jobs[i].pid, jobs[i].birth, jobs[i].image);
+      fprintf(f, "%d %llu %016llx %016llx\n", jobs[i].pid, jobs[i].birth, jobs[i].image,
+              jobs[i].instance);
   int err = ferror(f);
   if (fclose(f) || err)
     return false;
   journalDirty = rename("held.new", "held") != 0;
   return !journalDirty;
 }
+enum HoldState { GONE, RUNNING, STOPPED, UNVERIFIED };
+static enum HoldState process_state(pid_t pid, uint64_t birth) {
+  struct proc_bsdinfo b;
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sizeof(b)) != sizeof(b))
+    return kill(pid, 0) && errno == ESRCH ? GONE : UNVERIFIED;
+  if (birthof(&b) != birth || b.pbi_status == SZOMB)
+    return GONE;
+  if (b.pbi_uid != getuid() || b.pbi_ruid != getuid() || (b.pbi_flags & PROC_FLAG_TRACED))
+    return UNVERIFIED;
+  return b.pbi_status == SSTOP ? STOPPED : RUNNING;
+}
+static enum HoldState hold_state(const Job *j) {
+  enum HoldState state = process_state(j->pid, j->birth);
+  if (state != STOPPED)
+    return state;
+  struct proc_bsdinfo b;
+  /* Only legacy records need a path match. Never fall back from a failed
+     instance check to a weaker check. */
+  if (j->instance)
+    return instance_tag(j->pid) == j->instance ? STOPPED : UNVERIFIED;
+  return same(j, &b) ? STOPPED : UNVERIFIED;
+}
+static bool resume_held(Job *j) {
+  enum HoldState state = hold_state(j);
+  if (state == STOPPED) {
+    if (kill(j->pid, SIGCONT) && errno != ESRCH)
+      return false;
+    state = hold_state(j);
+  }
+  return state == RUNNING || state == GONE;
+}
 static bool release(Job *j) {
   if (!j->held || dry)
     return true;
-  struct proc_bsdinfo b;
-  if (same(j, &b) && !(b.pbi_flags & PROC_FLAG_TRACED) && kill(j->pid, SIGCONT) && errno != ESRCH)
+  if (!resume_held(j)) {
+    j->pending = true;
+    j->delay = RELEASE_PENDING;
     return false;
+  }
   journalDirty = true;
   j->paused += now - j->queued;
-  j->held = false;
+  j->held = j->pending = false;
   released++;
   return true;
 }
-static void recover(void) {
+static bool recover(void) {
   FILE *f = fopen("held", "r");
   if (!f)
-    return;
-  Job j = {0};
-  while (fscanf(f, "%d %llu %llx", &j.pid, &j.birth, &j.image) == 3) {
-    struct proc_bsdinfo b;
-    if (same(&j, &b) && b.pbi_status == SSTOP && !(b.pbi_flags & PROC_FLAG_TRACED))
-      kill(j.pid, SIGCONT);
+    return errno == ENOENT;
+  char line[160], extra;
+  bool valid = true;
+  while (fgets(line, sizeof(line), f)) {
+    Job j = {.held = true};
+    int n = sscanf(line, "%d %llu %llx %llx %c", &j.pid, &j.birth, &j.image, &j.instance, &extra);
+    if (n == 3)
+      n = sscanf(line, "%d %llu %llx %c", &j.pid, &j.birth, &j.image, &extra) == 3 ? 3 : 0;
+    if ((n != 3 && n != 4) || j.pid <= 1 || !j.birth || !j.image || nj == MAXJ ||
+        !strchr(line, '\n')) {
+      valid = false;
+      break;
+    }
+    jobs[nj++] = j;
   }
+  valid = valid && !ferror(f);
   fclose(f);
-  unlink("held");
+  if (!valid)
+    return false;
+  /* Leave unresolved workers on disk, even when another entry succeeded. */
+  for (int i = 0; i < nj; i++)
+    jobs[i].held = !resume_held(&jobs[i]);
+  if (nj && !journal())
+    return false;
+  for (int i = 0; i < nj; i++)
+    if (jobs[i].held)
+      return false;
+  nj = 0;
+  return true;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
   return !dry && !j->guarded && !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
@@ -56,11 +118,12 @@ static bool can_park(Job *j) {
   return proc_listchildpids(j->pid, children, sizeof(children)) == 0;
 }
 static bool park(Job *j) {
-  if (!can_park(j))
+  if (!can_park(j) || !(j->instance = instance_tag(j->pid)))
     return false;
   j->held = true;
   j->queued = now;
-  if (!journal() || !can_park(j) || kill(j->pid, SIGSTOP)) {
+  if (!journal() || !can_park(j) || instance_tag(j->pid) != j->instance ||
+      kill(j->pid, SIGSTOP)) {
     j->held = false;
     journal();
     return false;
@@ -83,7 +146,14 @@ static bool child_present(pid_t p) {
       return true;
   return false;
 }
-static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, uint64_t wall, Job *old) {
+static uint64_t firstScan, previousScan;
+static bool fresh_worker(uint64_t start, uint64_t current) {
+  /* A worker may be between fork and exec during a scan. Keep the normal
+     one-second discovery window and extend it across a delayed scan. */
+  return start > firstScan && start <= current &&
+         (start > previousScan || (current - start) * tickSeconds < 1);
+}
+static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *old) {
   pid_t pid = (pid_t)b->pbi_pid;
   char path[PROC_PIDPATHINFO_MAXSIZE];
   if (proc_pidpath(pid, path, sizeof(path)) <= 0)
@@ -105,9 +175,11 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, uint64
     *j = *old;
     old->seen = true;
     bool cancel =
-        (p->kp_proc.p_siglist & (sigmask(SIGTERM) | sigmask(SIGINT) | sigmask(SIGHUP))) != 0;
-    if (j->held && (j->ppid != (pid_t)b->pbi_ppid || b->pbi_status != SSTOP || cancel)) {
-      if (b->pbi_status == SSTOP && !release(j))
+        (p->kp_proc.p_siglist & (sigmask(SIGTERM) | sigmask(SIGINT) | sigmask(SIGHUP) |
+                                  sigmask(SIGQUIT))) != 0;
+    if (j->held && (j->pending || j->ppid != (pid_t)b->pbi_ppid || b->pbi_status != SSTOP ||
+                    cancel)) {
+      if (!release(j))
         return true;
       journalDirty = true;
       j->held = false;
@@ -143,11 +215,6 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, uint64
       return false;
     predict(j);
     j->priorityOnly = s != BATCH;
-    j->eligible = s == BATCH && wall >= j->birth && wall - j->birth < 1000000 && now - booted > .5;
-    j->learnable = wall >= j->birth && wall - j->birth < 1000000 && now - booted > .5;
-    j->guarded = !j->learnable;
-    if (j->guarded)
-      j->priorityOnly = true;
     j->observing = !(j->learned || j->seeded);
   }
   struct rusage_info_v2 r = {0};
@@ -155,6 +222,12 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, uint64
     if (old && j->held)
       return true;
     return false;
+  }
+  if (!old) {
+    j->learnable = fresh_worker(r.ri_proc_start_abstime, mach_absolute_time());
+    j->guarded = !j->learnable;
+    j->priorityOnly |= j->guarded;
+    j->eligible = !j->priorityOnly;
   }
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
@@ -171,7 +244,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, uint64
     j->observing = false;
   if (!j->observing) {
     j->material |= expensive(fmax(j->estimateMem, j->peakMem), fmax(j->estimateCPU, j->peakCPU));
-    if (!j->material || (!j->held && !j->active && now - j->started > OBSERVE + .6))
+    if (!j->material)
       j->eligible = false;
     if (j->material && !j->eligible && !j->active)
       j->priorityOnly = true;
@@ -182,9 +255,9 @@ static void collect(void) {
   np = nj;
   memcpy(prev, jobs, nj * sizeof(Job));
   nj = 0;
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  uint64_t wall = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+  int reserved = 0;
+  for (int i = 0; i < np; i++)
+    reserved += prev[i].held;
   for (unsigned k = 0; k < count && nj < MAXJ; k++) {
     struct kinfo_proc *p = &procs[k];
     pid_t pid = p->kp_proc.p_pid;
@@ -204,6 +277,8 @@ static void collect(void) {
       continue;
 #endif
     Job *old = find(prev, np, pid);
+    if (nj + reserved >= MAXJ && (!old || !old->held))
+      continue;
     if (!old && (p->kp_eproc.e_ppid <= 1 || protected_name(p->kp_proc.p_comm)))
       continue;
     if (p->kp_proc.p_flag & (P_TRACED | P_CONTROLT))
@@ -215,15 +290,21 @@ static void collect(void) {
     if (b.pbi_status == SSTOP && (!old || !old->held))
       continue;
     Job j = {0};
-    if (inspect(&j, &b, p, wall, old))
+    if (inspect(&j, &b, p, old)) {
+      if (old && old->held && old->seen)
+        reserved--;
+      else if (nj + reserved >= MAXJ)
+        continue;
       jobs[nj++] = j;
+    }
   }
   bool dirty = false;
   for (int i = 0; i < np; i++)
     if (!prev[i].seen) {
       Job *j = prev + i;
       if (j->held) {
-        release(j);
+        if (!release(j))
+          jobs[nj++] = *j;
         dirty = true;
       } else if (!lookup(j->pid) || lookup(j->pid)->kp_proc.p_stat == SZOMB)
         finish(j);
@@ -300,6 +381,8 @@ static void schedule(Meter m) {
       cpu += j->cpu;
       continue;
     }
+    if (j->pending)
+      continue;
     if (j->priorityOnly || j->child || !j->eligible) {
       if (j->held) {
         if (!release(j))
@@ -325,7 +408,7 @@ static void schedule(Meter m) {
       used += jobs[i].mem;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->active || !j->material || j->observing)
+    if (j->pending || j->active || !j->material || j->observing)
       continue;
     double extra = reserve(j) - (j->held ? j->mem : 0);
     bool safety = j->held && now - j->queued >= cfg.wait && now - lastAdmission >= 4;

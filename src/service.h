@@ -57,7 +57,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Cannot read local learning state\n");
       return 5;
     }
-    recover();
+    if (!recover()) {
+      fprintf(stderr, "DevQ could not confirm recovery. Retained the hold journal.\n");
+      return 6;
+    }
     if (EQ(argv[1], "recover"))
       return 0;
   }
@@ -73,11 +76,13 @@ int main(int argc, char **argv) {
   signal(SIGINT, onexit);
   signal(SIGTERM, onexit);
   signal(SIGHUP, onexit);
+  firstScan = previousScan = mach_absolute_time();
   now = booted = mono();
   double lastWrite = -10, lastMetrics = -10, lastLearn = -10, lag = 0;
   int errors = 0;
   while (!done) {
     now = mono();
+    uint64_t scan = mach_absolute_time();
     if (snapshot()) {
       if (++errors >= 4 || dry) {
         done = 1;
@@ -89,6 +94,7 @@ int main(int argc, char **argv) {
     errors = 0;
     Meter m = measure(lag);
     collect();
+    previousScan = scan;
     schedule(m);
     if (dry && now - booted >= OBSERVE + .3) {
       status(stdout, m);

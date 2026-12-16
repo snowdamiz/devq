@@ -9,17 +9,20 @@ import tempfile
 HOME = Path.home().resolve()
 START = b"<!-- devq:begin -->"
 END = b"<!-- devq:end -->"
-PREVIOUS = "75b7de4837b487601f03b036b5837484d811f18f79d33c174a7e08372dd619bf"
+PREVIOUS = {
+    "75b7de4837b487601f03b036b5837484d811f18f79d33c174a7e08372dd619bf",
+    "5f362a9ae059a9287f034d069e56f05c56f405d8d7838036d5375b62c4cfef33",
+}
 GUIDE = b"""<!-- devq:begin -->
 ## Local Mac workload queue
 
 DevQ can pause heavy background workers. For long builds, checks and tests use `~/.local/bin/devq run -- COMMAND [ARGS...]` once, when compatible with the requested command and permissions. It reports waits and releases on stderr. Preserve exact commands and raw streams when required.
 
-Before retrying silent work, check `~/.local/bin/devq why PID` with the command's local PID or its dedicated wrapper PID. Never use a tool session ID or a shared agent PID. Without a PID, use `~/.local/bin/devq why` and match the worker to your command.
+Before retrying silent work, check `~/.local/bin/devq why PID` with the command's local PID or its dedicated wrapper PID. Never use a tool session ID or a shared agent PID. Without a PID, `~/.local/bin/devq why` lists the whole account. Verify the worker belongs to your command before attributing a delay to DevQ.
 
 - Waiting on your worker means keep polling the original invocation. DevQ resumes it automatically. External deadlines still apply.
 - Clear only means no hold was confirmed. Check actual progress before diagnosing a hang.
-- Unknown means recheck the PID and `~/.local/bin/devq status`. Never bypass the queue or start a duplicate because of a timeout or another job's hold.
+- Unknown means recheck the PID and `~/.local/bin/devq status`. If either is unavailable, keep the original invocation. Never bypass DevQ or duplicate work. After cancellation, check for surviving workers before retrying.
 <!-- devq:end -->
 """
 
@@ -60,7 +63,7 @@ def manage(path, action):
             return "skipped manually edited section"
         # Upgrade only our exact prior bytes. Preserve all surrounding instructions.
         section = old[old.index(START):old.index(END) + len(END) + 1]
-        if section != GUIDE and hashlib.sha256(section).hexdigest() != PREVIOUS:
+        if section != GUIDE and hashlib.sha256(section).hexdigest() not in PREVIOUS:
             return "skipped manually edited section"
         if action == "status":
             return "installed" if section == GUIDE else "update available"
