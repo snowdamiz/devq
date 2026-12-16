@@ -1,0 +1,70 @@
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <time.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <stdint.h>
+
+int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "cpu")) {
+    volatile uint64_t work = 1;
+    while (1)
+      work = work * 1664525 + 1013904223;
+  }
+  if (argc > 1 && !strcmp(argv[1], "memory")) {
+    size_t len = 48 * 1024 * 1024;
+    volatile unsigned char *heap = malloc(len);
+    if (!heap)
+      return 2;
+    for (size_t i = 0; i < len; i += 4096)
+      heap[i] = (unsigned char)(i / 4096);
+  }
+  if (argc > 1 && !strcmp(argv[1], "socket")) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+      return 3;
+  }
+  if (argc > 1 && !strcmp(argv[1], "spawn")) {
+    pid_t child = fork();
+    if (child < 0)
+      return 4;
+    if (child == 0) {
+      execl("bin/newtool", "newtool", "memory", NULL);
+      _exit(2);
+    }
+    printf("%d\n", child);
+    fflush(stdout);
+    int status = 0;
+    return waitpid(child, &status, 0) < 0 ? 3 : 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "fork")) {
+    pid_t child = fork();
+    if (child < 0)
+      return 4;
+    if (child == 0) {
+      while (getppid() != 1)
+        usleep(20000);
+      return 0;
+    }
+    waitpid(child, NULL, 0);
+    return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "gate")) {
+    printf("%d\n", getpid());
+    fflush(stdout);
+    for (int i = 0; i < 500; i++) {
+      if (access("finish", F_OK) == 0) {
+        puts("clean output");
+        return 23;
+      }
+      usleep(20000);
+    }
+    return 42;
+  }
+  sleep(60);
+  return 0;
+}

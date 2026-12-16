@@ -1,0 +1,176 @@
+/* The signature is local to the account. Never persist the command, directory,
+   source file names, arguments, executable name, or the environment. */
+static unsigned char salt[32];
+static Pattern patterns[MAXP];
+static int nPatterns;
+static bool changed;
+static unsigned learnedRuns;
+static struct {
+  char name[96];
+  double mib, cpu;
+} hints[64];
+static int nHints;
+
+static uint64_t tag(const void *text, size_t len) {
+  unsigned char digest[32];
+  uint64_t v;
+  CCHmac(kCCHmacAlgSHA256, salt, sizeof(salt), text, len, digest);
+  memcpy(&v, digest, sizeof(v));
+  return v ? v : 1;
+}
+static uint64_t signature(const char *exe, int ac, char **av) {
+  /* Only structural tokens. Drop values, IDs, numbers, paths and anything
+     following a flag that may be a secret. Hash the result before returning. */
+  char shape[768] = {0};
+  strlcpy(shape, exe, sizeof(shape));
+  for (int i = 1; i < ac && i <= 10; i++) {
+    const char *s = av[i];
+    if (IS(s, "--", "-c", "-e", "--eval", "--token", "--password", "--secret"))
+      break;
+    if (*s == '-') {
+      char flag[48];
+      size_t len = strcspn(s, "=");
+      if (len < sizeof(flag)) {
+        memcpy(flag, s, len);
+        flag[len] = 0;
+        strlcat(shape, "|", sizeof(shape));
+        strlcat(shape, flag, sizeof(shape));
+      }
+      continue;
+    }
+    s = base(s);
+    if (!*s || strlen(s) > 72 || (!strchr(s, '.') && i > 1) || isdigit((unsigned char)*s))
+      continue;
+    if (strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != strlen(s))
+      continue;
+    strlcat(shape, "/", sizeof(shape));
+    strlcat(shape, s, sizeof(shape));
+  }
+  uint64_t key = tag(shape, strlen(shape));
+  memset_s(shape, sizeof(shape), 0, sizeof(shape));
+  return key;
+}
+static Pattern *pattern(uint64_t key) {
+  for (int i = 0; i < nPatterns; i++)
+    if (patterns[i].key == key)
+      return patterns + i;
+  return NULL;
+}
+static void load_rules(void) {
+  nHints = 0;
+  FILE *f = fopen("profiles", "r");
+  if (!f)
+    return;
+  char line[256], name[96];
+  double mem, cpu;
+  while (nHints < (int)COUNT(hints) && fgets(line, sizeof(line), f)) {
+    if (line[0] == '#' || sscanf(line, "%95s %lf %lf", name, &mem, &cpu) != 3)
+      continue;
+    if (!(mem >= 0 && mem < 1e7 && cpu >= 0 && cpu < 1024))
+      continue;
+    strlcpy(hints[nHints].name, name, sizeof(hints[nHints].name));
+    hints[nHints].mib = mem;
+    hints[nHints++].cpu = cpu;
+  }
+  fclose(f);
+}
+static bool load_learning(void) {
+  FILE *f = fopen("key", "rb");
+  if (f) {
+    bool ok = fread(salt, 1, sizeof(salt), f) == sizeof(salt);
+    fclose(f);
+    if (!ok)
+      return false;
+  } else {
+    if (errno != ENOENT)
+      return false;
+    arc4random_buf(salt, sizeof(salt));
+    if (!dry) {
+      f = fopen("key.new", "wb");
+      if (!f)
+        return false;
+      bool ok = fwrite(salt, 1, sizeof(salt), f) == sizeof(salt);
+      if (fclose(f) || !ok || rename("key.new", "key"))
+        return false;
+    }
+  }
+  load_rules();
+  nPatterns = 0;
+  f = fopen("patterns", "r");
+  if (!f)
+    return errno == ENOENT;
+  char line[256];
+  long long t = time(NULL);
+  Pattern r;
+  while (nPatterns < MAXP && fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "%llx %u %lf %lf %lf %lld", &r.key, &r.runs, &r.mem, &r.cpu, &r.seconds,
+               &r.last) != 6)
+      continue;
+    if (r.key && r.runs && r.cpu >= 0 && r.cpu <= 1024 && r.mem >= 0 && r.mem < 1e7 &&
+        r.seconds > 0 && r.seconds <= 86400 && r.last >= t - 30 * 86400 && r.last <= t + 60)
+      patterns[nPatterns++] = r;
+  }
+  fclose(f);
+  return true;
+}
+static void save_learning(void) {
+  if (dry || !changed)
+    return;
+  FILE *f = fopen("patterns.new", "w");
+  if (!f)
+    return;
+  for (int i = 0; i < nPatterns; i++) {
+    Pattern r = patterns[i];
+    fprintf(f, "%016llx %u %.3f %.4f %.3f %lld\n", r.key, r.runs, r.mem, r.cpu, r.seconds, r.last);
+  }
+  int err = ferror(f);
+  if (!fclose(f) && !err && !rename("patterns.new", "patterns"))
+    changed = false;
+}
+static bool expensive(double mem, double cpu) { return mem >= ramMiB / 64.0 || cpu >= .5; }
+static void predict(Job *j) {
+  Pattern *r = pattern(j->key);
+  if (r) {
+    j->estimateMem = r->mem;
+    j->estimateCPU = r->cpu;
+    j->learned = true;
+    return;
+  }
+  for (int i = 0; i < nHints; i++)
+    if (EQ(hints[i].name, j->exe)) {
+      j->seeded = true;
+      j->estimateMem = hints[i].mib;
+      j->estimateCPU = hints[i].cpu;
+      return;
+    }
+}
+static void finish(Job *j) {
+  if (dry || !j->learnable || j->held || !j->key || !j->last ||
+      j->last - j->started - j->paused < OBSERVE || !j->active)
+    return;
+  double elapsed = j->last - j->started - j->paused;
+  if (elapsed > 3600 || j->wasParent || j->guarded)
+    return;
+  Pattern *r = pattern(j->key);
+  if (!r) {
+    if (!expensive(j->peakMem, j->peakCPU))
+      return;
+    if (nPatterns < MAXP)
+      r = &patterns[nPatterns++];
+    else {
+      r = patterns;
+      for (int i = 1; i < MAXP; i++)
+        if (patterns[i].last < r->last)
+          r = &patterns[i];
+    }
+    *r = (Pattern){.key = j->key};
+  }
+  /* React to new peaks immediately, age past outliers over lighter runs. */
+  r->mem = fmax(j->peakMem, .8 * r->mem + .2 * j->peakMem);
+  r->cpu = fmax(j->peakCPU, .8 * r->cpu + .2 * j->peakCPU);
+  r->seconds = r->runs ? .7 * r->seconds + .3 * elapsed : elapsed;
+  r->runs++;
+  r->last = time(NULL);
+  learnedRuns++;
+  changed = true;
+}

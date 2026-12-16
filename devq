@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+d="$HOME/.local/share/devq"
+state="$HOME/.local/state/devq"
+id="local.devq.agent"
+domain="gui/$(/usr/bin/id -u)"
+plist="$HOME/Library/LaunchAgents/$id.plist"
+case "${1:-}" in
+  why|run) exec "$d/devqd" client "$state" "$@" ;;
+  agents) exec /usr/bin/python3 "$d/agents.py" "${2:-status}" ;;
+esac
+cd "$state"
+running() { /bin/launchctl print "$domain/$id" >/dev/null 2>&1; }
+case "${1:-status}" in
+ status)
+   if running; then
+     if [ -f status ]; then cat status; else echo 'Starting or restarting. Run devq status again shortly.'; fi
+   else echo "DevQ is off."; fi ;;
+ off)
+   /bin/launchctl disable "$domain/$id"
+   if running; then /bin/launchctl bootout "$domain/$id"; fi
+   n=0
+   while ! "$d/devqd" recover; do n=$((n+1)); if [ "$n" -ge 40 ]; then echo "Controller is still shutting down." >&2; exit 1; fi; sleep .15; done
+   echo 'DevQ is off. Waiting workers have been released.' ;;
+ on)
+   /bin/launchctl enable "$domain/$id"
+   if ! running; then /bin/launchctl bootstrap "$domain" "$plist"; fi
+   echo 'DevQ is enabled.' ;;
+ history) exec /usr/bin/python3 "$d/history.py" "${2:-30}" ;;
+ reload)
+   running || { echo "DevQ is off." >&2; exit 1; }
+   test -s policy && "$d/devqd" validate >/dev/null || { echo "Invalid policy." >&2; exit 1; }
+   : > reload
+   n=0
+   while [ -f reload ]; do
+    n=$((n+1))
+    if [ "$n" -ge 60 ]; then echo "No acknowledgement yet." >&2; exit 1; fi
+    sleep .1
+   done
+   if ! /usr/bin/cmp -s policy applied; then echo "Check applied and policy in $state. Use canonical numeric values. Safety and nice are startup-only." >&2; exit 1; fi
+   echo "DevQ confirmed the policy without a restart." ;;
+ preview) exec "$d/devqd" preview ;;
+ *) echo 'Usage: devq [status|why [--json] [PID]|run -- command ...|agents [status|install|remove]|history [minutes]|on|off|preview|reload]' >&2; exit 2 ;;
+esac

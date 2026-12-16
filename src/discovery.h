@@ -1,0 +1,195 @@
+static struct kinfo_proc *procs;
+static unsigned count;
+static int pidmap[100000];
+static uint64_t birthof(struct proc_bsdinfo *b) {
+  return b->pbi_start_tvsec * 1000000ULL + b->pbi_start_tvusec;
+}
+static bool info(pid_t p, struct proc_bsdinfo *b) {
+  return p > 1 && proc_pidinfo(p, PROC_PIDTBSDINFO, 0, b, sizeof(*b)) == (int)sizeof(*b) &&
+         b->pbi_uid == getuid() && b->pbi_ruid == getuid() && b->pbi_status != SZOMB;
+}
+static bool same(Job *j, struct proc_bsdinfo *b) {
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  return info(j->pid, b) && birthof(b) == j->birth &&
+         proc_pidpath(j->pid, path, sizeof(path)) > 0 && tag(path, strlen(path)) == j->image;
+}
+static int snapshot(void) {
+  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)getuid()};
+  size_t bytes = 0;
+  if (sysctl(mib, 4, NULL, &bytes, NULL, 0))
+    return -1;
+  bytes += sizeof(struct kinfo_proc) * 512;
+  struct kinfo_proc *p = realloc(procs, bytes);
+  if (!p)
+    return -1;
+  procs = p;
+  if (sysctl(mib, 4, procs, &bytes, NULL, 0))
+    return -1;
+  count = (unsigned)(bytes / sizeof(*procs));
+  memset(pidmap, 0, sizeof(pidmap));
+  for (unsigned i = 0; i < count; i++) {
+    unsigned pid = procs[i].kp_proc.p_pid;
+    if (pid < COUNT(pidmap))
+      pidmap[pid] = i + 1;
+  }
+  return 0;
+}
+static struct kinfo_proc *lookup(unsigned pid) {
+  return pid < COUNT(pidmap) && pidmap[pid] ? &procs[pidmap[pid] - 1] : NULL;
+}
+static char roots[64][96];
+static int nroots;
+static void load_roots(void) {
+  nroots = 0;
+  FILE *f = fopen("agents", "r");
+  if (!f)
+    return;
+  char line[128], name[96];
+  while (nroots < 64 && fgets(line, sizeof(line), f))
+    if (line[0] != '#' && sscanf(line, "%95s", name) == 1)
+      strlcpy(roots[nroots++], name, sizeof(roots[0]));
+  fclose(f);
+}
+/* Roles only establish boundaries and exclusions. They never decide cost. */
+static bool shell(const char *n) {
+  return IS(n, "sh", "zsh", "bash", "fish", "dash", "ksh", "nu", "pwsh", "csh", "tcsh");
+}
+static bool sponsor(const char *n) {
+  for (int i = 0; i < nroots; i++)
+    if (EQ(roots[i], n))
+      return true;
+  return IS(n, "claude", "codex", "t3", "antigravity", "agent-host", "opencode", "gemini",
+            "cursor-agent", "codex-cli", "aider", "amp", "goose", "grok", "devq-agent",
+            "claude-code", "agent", "codex-app-server");
+}
+static bool protected_name(const char *s) {
+  return shell(s) || sponsor(s) ||
+         IS(s, "devqd", "devqd-lab", "launchd", "ssh", "sshd", "sudo", "login", "su", "tmux",
+            "screen", "node_repl", "browse", "codex-code-mode-host", "git", "git-remote-https",
+            "postgres", "redis-server", "docker", "docker-compose", "Dock", "Finder",
+            "WindowServer", "Terminal", "taskpolicy", "timeout", "xargs", "caffeinate", "osascript",
+            "open", "npm", "npx", "pnpm", "yarn", "make", "ninja") ||
+         HAS(s, ".xpc") || HAS(s, "MCP") || HAS(s, "-agent") || HAS(s, "-mcp") || HAS(s, "mcp-") ||
+         HAS(s, "-daemon") || HAS(s, "language-server") || HAS(s, "agent-host") ||
+         HAS(s, "-server") || HAS(s, "-session") || HAS(s, "-repl");
+}
+static bool system_path(const char *path) {
+  return !strncmp(path, "/System/", 8) || !strncmp(path, "/usr/libexec/", 13) ||
+         !strncmp(path, "/usr/sbin/", 10) || !strncmp(path, "/Library/Apple/", 15) ||
+         HAS(path, ".xpc/") || HAS(path, "/SimulatorRuntime") || HAS(path, ".simruntime/") ||
+         HAS(path, "/CoreSimulator/Devices/") || HAS(path, ".appex/");
+}
+static bool interactive_args(int ac, char **av) {
+  for (int i = 1; i < ac; i++) {
+    const char *a = av[i];
+    if (IS(a, "--watch", "--watchAll", "-w", "--help", "--version", "--stdio", "--lsp", "--serve",
+           "--daemon", "--inspect-brk", "--ui", "--interactive", "--server", "--repl", "--listen",
+           "--agent", "--mcp", "--resume", "--session", "--chat", "--agent-mode", "--continue",
+           "--remote-debugging-port", "--headless", "--remote-debugging-pipe") ||
+        HAS(a, "--watch=") || HAS(a, "--inspect-brk=") || HAS(a, "--session-id") ||
+        HAS(a, "--session=") || HAS(a, "--agent=") || HAS(a, "--headless="))
+      return true;
+    if (i < 4 && (IS(a, "watch", "dev", "server", "serve", "start", "daemon", "app-server", "agent",
+                     "chat", "repl", "mcp", "lsp") ||
+                  HAS(a, "/claude-code/") || HAS(a, "/@openai/codex/") ||
+                  HAS(a, "/agent-device/") || HAS(a, "/expo-device-hub/") ||
+                  IS(base(a), "server.js", "server.mjs", "server.ts", "agent.js", "agent.mjs",
+                     "cli-agent.js")))
+      return true;
+  }
+  return false;
+}
+enum Scope { IGNORE, INDIRECT, BATCH };
+static enum Scope scope(pid_t pid) {
+  struct kinfo_proc *self = lookup(pid);
+  if (!self)
+    return IGNORE;
+  pid_t pp = self->kp_eproc.e_ppid;
+  bool viaShell = false;
+  for (int depth = 0; depth < 48 && pp > 1; depth++) {
+    struct kinfo_proc *k = lookup(pp);
+    if (!k)
+      break;
+    const char *n = k->kp_proc.p_comm;
+    if (sponsor(n))
+      return BATCH;
+    if (k->kp_proc.p_flag & P_CONTROLT)
+      return IGNORE;
+    /* A headless devq run invocation is an explicit batch launch. */
+    if (shell(n) || IS(n, "devqd", "devqd-lab"))
+      viaShell = true;
+    if (k->kp_eproc.e_flag & EPROC_SLEADER)
+      break;
+    pp = k->kp_eproc.e_ppid;
+  }
+  /* A noninteractive shell can be used by any new agent. Standalone
+     grandchildren of non-GUI tools have weaker provenance. */
+  if (viaShell)
+    return BATCH;
+  struct kinfo_proc *p = lookup(self->kp_eproc.e_ppid);
+  if (!p)
+    return IGNORE;
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  if (proc_pidpath(p->kp_proc.p_pid, path, sizeof(path)) <= 0 || system_path(path) ||
+      HAS(path, ".app/"))
+    return IGNORE;
+  /* An unfamiliar headless runner capturing output looks like a batch
+     launcher, even if it never invokes a shell or sets an agent name. */
+  struct proc_fdinfo fd[64];
+  int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));
+  for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
+    if ((fd[i].proc_fd == 1 || fd[i].proc_fd == 2) && fd[i].proc_fdtype == PROX_FDTYPE_PIPE)
+      return BATCH;
+  return p->kp_eproc.e_ppid > 1 ? INDIRECT : IGNORE;
+}
+static bool identify(Job *j, const char *path) {
+  static char buf[1048576];
+  char *av[48];
+  int n = 0, ac = 0;
+  int mib[] = {CTL_KERN, KERN_PROCARGS2, j->pid};
+  size_t len = sizeof(buf);
+  if (sysctl(mib, 3, buf, &len, NULL, 0) || len <= sizeof(int))
+    return false;
+  memcpy(&n, buf, sizeof(n));
+  char *p = buf + sizeof(int), *end = buf + len;
+  while (p < end && *p)
+    p++;
+  while (p < end && !*p)
+    p++;
+  while (p < end && ac < n && ac < (int)COUNT(av)) {
+    char *q = memchr(p, 0, (size_t)(end - p));
+    if (!q)
+      break;
+    av[ac++] = p;
+    p = q + 1;
+  }
+  bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
+  if (ok) {
+    j->image = tag(path, strlen(path));
+    j->key = signature(j->exe, ac, av);
+  }
+  memset_s(buf, sizeof(buf), 0, len);
+  return ok;
+}
+static bool connected(pid_t pid) {
+  struct proc_fdinfo fd[256];
+  int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));
+  if (bytes <= 0 || bytes >= (int)sizeof(fd))
+    return true;
+  for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
+    if (fd[i].proc_fdtype == PROX_FDTYPE_SOCKET && fd[i].proc_fd > 2)
+      return true;
+  return false;
+}
+static int cmp(const void *a, const void *b) {
+  const Job *x = a, *y = b;
+  if (x->birth != y->birth)
+    return x->birth < y->birth ? -1 : 1;
+  return x->pid - y->pid;
+}
+static Job *find(Job *arr, int n, pid_t pid) {
+  for (int i = 0; i < n; i++)
+    if (arr[i].pid == pid)
+      return &arr[i];
+  return NULL;
+}

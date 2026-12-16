@@ -1,0 +1,130 @@
+static const char *label(Job *j) {
+  if (j->held)
+    return "waiting";
+  if (j->observing)
+    return "observing";
+  if (!j->material)
+    return "light";
+  if (j->guarded)
+    return "accounted";
+  if (j->priorityOnly)
+    return "priority";
+  return "running";
+}
+static void status(FILE *out, Meter m) {
+  time_t t = time(NULL);
+  char when[64];
+  strftime(when, sizeof(when), "%F %T %Z", localtime(&t));
+  int waiting = 0, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
+  for (int i = 0; i < nj; i++) {
+    Job *j = jobs + i;
+    if (j->held)
+      waiting++;
+    else if (j->observing)
+      watch++;
+    else if (!j->material)
+      light++;
+    else if (j->guarded)
+      guard++;
+    else if (j->priorityOnly)
+      bg++;
+    else
+      active++;
+  }
+  fprintf(out, "%s  %s   %.0f CPUs, %.1f GiB RAM\n", dry ? "Preview" : "DevQ 2", when, cores,
+          m.ram / 1024);
+  fprintf(out,
+          "CPU %.1f%%   Load %.2f   Swap I/O %.1f MiB/s   Swap used %.1f GiB   Wake delay %.1f ms  "
+          " VM pressure %d\n",
+          m.cpu * 100, m.load, m.swap, m.usedSwap / 1024, m.lag, m.pressure);
+  fprintf(out, "Admission %s   Estimated budget %.1f GiB   Spacing %.2fs\n",
+          m.level >= 1  ? "waiting"
+          : m.level > 0 ? "paced"
+                        : "open",
+          m.budget / 1024, m.pace);
+  fprintf(out,
+          "Running %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
+          "Safety releases %lu\n",
+          active, waiting, bg, queued, released, expired);
+  fprintf(out,
+          "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
+          "hints %d\n",
+          watch, light, guard, nPatterns, learnedRuns, nHints);
+  fprintf(out, "  PID  State       CPU cores    MiB  Prediction        Executable\n");
+  for (int i = 0; i < nj; i++) {
+    Job *j = jobs + i;
+    if (!dry && !j->material && !j->observing)
+      continue;
+    fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
+            j->held ? 0 : j->cpu, j->mem,
+            j->learned  ? "learned"
+            : j->seeded ? "hint"
+                        : "sample",
+            j->estimateMem, j->exe);
+    if (j->held)
+      fprintf(out, "  #%d  %.1fs  %s", j->position, now - j->queued, reasons[j->delay]);
+    fputc('\n', out);
+  }
+}
+/* Aggregate only. One bounded log plus its previous segment. No command text. */
+static void record_metrics(Meter m) {
+  static uint32_t previous[CPU_STATE_MAX];
+  static double then = 0;
+  static host_t host;
+  if (!host)
+    host = mach_host_self();
+  host_cpu_load_info_data_t data;
+  mach_msg_type_number_t length = HOST_CPU_LOAD_INFO_COUNT;
+  if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&data, &length) != KERN_SUCCESS)
+    return;
+  double sum = 0, idle = 0, system = 0;
+  for (int i = 0; i < CPU_STATE_MAX; i++) {
+    uint32_t change = (uint32_t)data.cpu_ticks[i] - previous[i];
+    previous[i] = (uint32_t)data.cpu_ticks[i];
+    sum += change;
+    if (i == CPU_STATE_IDLE)
+      idle = change;
+    if (i == CPU_STATE_SYSTEM)
+      system = change;
+  }
+  double elapsed = now - then;
+  bool ready = then > 0 && elapsed < 15 && sum > 0;
+  then = now;
+  if (!ready || access("no-history", F_OK) == 0)
+    return;
+  int active = 0, waiting = 0;
+  double oldest = 0, used = 0, head = 0;
+  for (int i = 0; i < nj; i++) {
+    Job *j = jobs + i;
+    if (j->held) {
+      used += j->mem;
+      if (!waiting)
+        head = reserve(j) - j->mem;
+      waiting++;
+      oldest = fmax(oldest, now - j->queued);
+    } else if (j->material && !j->priorityOnly) {
+      active++;
+      used += reserve(j);
+    } else
+      used += j->mem;
+  }
+  struct stat st;
+  if (stat("history.csv", &st) == 0 && st.st_size >= 2097152 &&
+      rename("history.csv", "history.previous.csv"))
+    return;
+  FILE *f = fopen("history.csv", "a");
+  if (!f)
+    return;
+  if (!fstat(fileno(f), &st) && !st.st_size)
+    fputs("time,controller,interval,cpu,system,load,swap_io,swap_mib,wake_ms,pressure,active,"
+          "waiting,oldest_s,queued,released,safety,admitted,budget_mib,charged_mib,head_mib,cache_"
+          "mib,stress\n",
+          f);
+  fprintf(f,
+          "%lld,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.2f,%d,%d,%d,%.1f,%lu,%lu,%lu,%lu,%.0f,%.0f,%.0f,"
+          "%.0f,%.3f\n",
+          (long long)time(NULL), getpid(), elapsed, 100 * (sum - idle) / sum, 100 * system / sum,
+          m.load, m.swap, m.usedSwap, m.lag, m.pressure, active, waiting, oldest, queued, released,
+          expired, admitted, m.budget, used, head, m.cache, m.level);
+  fclose(f);
+}
