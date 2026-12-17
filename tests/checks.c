@@ -295,6 +295,71 @@ static void test_compression(void) {
   puts("PASS FIFO launches recover one at a time while a sleeping parent remains alive");
 }
 
+static void test_backfill(void) {
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 100;
+  lastAdmission = 80;
+  Meter m = {.cpu = .19, .ram = ramMiB, .pressure = 1, .cache = 10900, .lag = 3,
+             .swap = .4, .load = 4, .budget = 36400};
+  Job head = {.delay = MEMORY, .held = true, .seeded = true, .mem = 53,
+              .estimateMem = 23552, .queued = 50};
+  double extra = reserve(&head) - head.mem;
+  assert(!stalled(&head, m));
+  now += 4;
+  assert(stalled(&head, m));
+  double spare = m.budget - 17160;
+  assert(spare < extra && spare + hint_margin(&head, m, extra) >= extra);
+  assert(reserve(&head) == 23552);
+  Meter tight = m;
+  tight.cache = cfg.cache + 100;
+  assert(hint_margin(&head, tight, extra) == 100);
+  head.learned = true;
+  assert(hint_margin(&head, m, extra) == 0);
+  head.learned = false;
+  head.launch = true;
+  assert(hint_margin(&head, m, extra) == 0);
+  head.launch = false;
+  for (int i = 0; i < 10; i++) {
+    Meter other = m;
+    Job j = head;
+    switch (i) {
+    case 0: other.power.thermal = SERIOUS; break;
+    case 1: other.power.lidSleep = true; break;
+    case 2: other.pressure = 4; break;
+    case 3: other.swap = cfg.lowSwap; break;
+    case 4: other.lag = cfg.goodLag; break;
+    case 5: other.load = cfg.lowLoad; break;
+    case 6: other.cache = cfg.cache - 1; break;
+    case 7: other.cpu = 1; break;
+    case 8: other.level = 1; break;
+    case 9: j.delay = PACE; break;
+    }
+    assert(!stalled(&j, other) && j.blockedSince == 0);
+    j.delay = MEMORY;
+    assert(!stalled(&j, m));
+  }
+  Meter mild = m;
+  mild.pressure = 2;
+  mild.power.thermal = FAIR;
+  assert(stalled(&head, mild) && hint_margin(&head, mild, extra) == 0);
+  mild.cpu = .7;
+  assert(!stalled(&head, mild));
+  nextTicket = 25;
+  assert(fill_room(&head, 2000, 0, 5000) == 1000);
+  nextTicket++;
+  assert(head.fillThrough == 25);
+  assert(fill_room(&head, 3500, 900, 5000) == 100);
+  assert(fill_room(&head, 3500, 1000, 5000) == 0);
+  assert(fill_room(&head, 4100, 900, 5000) == 0);
+  assert(head.fillThrough == 25);
+  assert(fill_room(&head, 3000, 0, 5000) == 1500 && head.fillThrough == 26);
+  lastAdmission = now;
+  assert(fill_room(&head, 1500, 0, 5000) == 0);
+  puts("PASS oversized hints, stable pressure gates, bounded backfill and head reservation");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -361,6 +426,7 @@ int main(void) {
   test_protection();
   test_exit_after_snapshot();
   test_compression();
+  test_backfill();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

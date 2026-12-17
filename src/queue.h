@@ -378,11 +378,14 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
 #include "launch.h"
 /* Age can discount other jobs' speculative reservations only. Never waive
    a hard gate, the head's own forecast, or the cost of anything resident. */
-static bool stale_reservations(const Job *j, Meter m, double resident, double extra) {
+static bool can_review(const Job *j, Meter m, double resident, double extra) {
   return j->held && !j->launch && j->delay == MEMORY && now - j->queued >= cfg.wait &&
-         now - lastAdmission >= 4 && m.power.thermal == NOMINAL && !m.power.lidSleep &&
+         m.power.thermal == NOMINAL && !m.power.lidSleep &&
          m.level == 0 && m.pressure == 1 && m.cache >= cfg.cache && m.swap < cfg.lowSwap &&
          m.lag < cfg.goodLag && m.load < cfg.lowLoad && resident + extra <= m.budget;
+}
+static bool stale_reservations(const Job *j, Meter m, double resident, double extra) {
+  return now - lastAdmission >= 4 && can_review(j, m, resident, extra);
 }
 /* Sleeping parents can wait on queued children. Estimate their physical
    cost using the system compression ratio, capped by actual savings across
@@ -417,7 +420,7 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
       (m.power.thermal == FAIR && cost + cfg.cache > m.cache) ||
       (m.pressure == 2 && cost + cfg.cache / 2 > m.cache))
     return delay;
-  /* Admit only the FIFO head, then observe the actual cost before another
+  /* Admit one at a time, then observe the actual cost before another
      start. Use the full smoothing window under a VM warning or fair heat. */
   return now - lastAdmission < observation_spacing(m) ? PACE : READY;
 }
@@ -435,8 +438,50 @@ static enum Delay pace_waiter(const Job *j, Meter m, enum Delay delay) {
     return PACE;
   return READY;
 }
+/* A healthy, continuous memory stall is different from a hold for pressure,
+   heat or pacing. Give the head the first chance on every scan. */
+static bool stalled(Job *head, Meter m) {
+  bool cautious = m.pressure == 2 || m.power.thermal == FAIR;
+  if (head->delay != MEMORY || m.level != 0 || (m.pressure != 1 && m.pressure != 2) ||
+      m.power.thermal >= SERIOUS || m.power.lidSleep || m.cpu >= (cautious ? .65 : .95) ||
+      m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
+      m.lag >= cfg.goodLag || m.load >= cfg.lowLoad) {
+    head->blockedSince = 0;
+    return false;
+  }
+  if (!head->blockedSince)
+    head->blockedSince = now;
+  return now - head->blockedSince >= 4;
+}
+/* An optional executable hint can greatly exceed a particular invocation's
+   peak. Limit uncertainty to the smaller of real cache surplus and 20% of
+   predicted growth. Keep the full reservation after this one start. */
+static double hint_margin(const Job *head, Meter m, double extra) {
+  if (!head->seeded || head->learned || !head->held || head->launch ||
+      m.pressure != 1 || m.power.thermal != NOMINAL ||
+      extra < m.budget / 2 || m.cpu >= .65 || m.swap >= cfg.lowSwap / 10 ||
+      !access("policy.automatic", F_OK) || errno != ENOENT)
+    return 0;
+  return fmin(extra * .2, fmin(cfg.cache * .8, fmax(0, m.cache - cfg.cache)));
+}
+/* Freeze half the initially spare capacity for small workers. Later gains
+   belong to the head. As soon as draining current backfills would suffice,
+   stop replacing them, even if more small workers keep arriving. */
+static double fill_room(Job *head, double spare, double running, double need) {
+  if (spare <= 0 || spare + running >= need || now - lastAdmission < OBSERVE)
+    return 0;
+  /* Freeze the eligible tickets too. Reopen only after the whole group
+     drains and the head has had a quiet window to claim the freed memory. */
+  if (!head->fillLimit || (running == 0 && now - lastAdmission >= 4)) {
+    head->fillLimit = spare / 2;
+    head->fillThrough = nextTicket;
+  }
+  return fmin(ramMiB / 32, fmin(spare / 2, head->fillLimit - running));
+}
 static void schedule(Meter m) {
   bool blocked = false, dirty = false;
+  double runningFills = 0, room = 0;
+  uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
   double cold = browserCold;
   int n = nBrowsers;
@@ -464,7 +509,12 @@ static void schedule(Meter m) {
       }
     }
     if (j->active) {
-      used += reserve(j);
+      double charge = reserve(j);
+      used += charge;
+      if (j->backfilled)
+        runningFills += charge;
+      if (j->adjusted || j->backfilled)
+        resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
       cpu += j->cpu;
       n++;
       priority(j);
@@ -508,6 +558,9 @@ static void schedule(Meter m) {
   nWaiting = 0;
   for (int i = 0; i < candidates; i++) {
     Job *j = line[i];
+    /* A matching run may have finished while this worker was waiting. */
+    if (j->held && j->predictionRevision != learnedRuns)
+      predict(j);
     double extra = reserve(j) - (j->held ? j->mem : 0);
     double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
@@ -517,6 +570,33 @@ static void schedule(Meter m) {
     bool safety = stale_reservations(j, m, resident, extra);
     if (safety)
       j->delay = READY;
+    bool adjusted = false, fill = false;
+    if (!blocked && stalled(j, m)) {
+      double spare = m.budget - (used - coldCredit);
+      double margin = hint_margin(j, m, extra);
+      double need = extra - margin;
+      if (margin > 0 && spare >= need && now - lastAdmission >= 4) {
+        adjusted = true;
+        j->delay = READY;
+      } else if (now - lastAdmission >= observation_spacing(m)) {
+        /* Under warning pressure or fair heat, include the cache floor
+           even for starts that would fit without compression credit. */
+        if (m.power.thermal == FAIR)
+          spare = fmin(spare, m.cache - cfg.cache);
+        else if (m.pressure == 2)
+          spare = fmin(spare, m.cache - cfg.cache / 2);
+        if (!can_review(j, m, resident, extra)) {
+          room = fill_room(j, spare, runningFills, need);
+          through = j->fillThrough;
+        }
+      }
+    } else if (blocked && room > 0 && j->delay == FIFO && j->held && !j->launch &&
+               j->ticket <= through && reserve(j) <= room &&
+               capacity(m, used, extra, cpu, demand, false, coldCredit) == READY) {
+      fill = true;
+      j->delay = READY;
+      room = 0;
+    }
     if (j->launch) {
       if (!notify_launch(j))
         continue;
@@ -544,6 +624,15 @@ static void schedule(Meter m) {
       expired++;
       blocked = true;
     }
+    if (fill) {
+      j->backfilled = true;
+      backfilled++;
+    }
+    if (adjusted) {
+      j->adjusted = true;
+      adjustedHints++;
+    }
+    room = 0;
     j->active = true;
     j->admitted = lastAdmission = now;
     admitted++;

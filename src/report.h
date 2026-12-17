@@ -121,8 +121,8 @@ static void status(FILE *out, Meter m) {
           m.budget / 1024, spacing, thermalNames[m.power.thermal], protection(m));
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
-          "Safety releases %lu\n",
-          active, waiting, bg, queued, released, expired);
+          "Safety releases %lu   Backfilled %lu   Adjusted hints %lu\n",
+          active, waiting, bg, queued, released, expired, backfilled, adjustedHints);
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   Charged %.1f GiB   Compression estimate %.1f GiB\n",

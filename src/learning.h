@@ -129,8 +129,10 @@ static void save_learning(void) {
 }
 static bool expensive(double mem, double cpu) { return mem >= ramMiB / 64.0 || cpu >= .5; }
 static void predict(Job *j) {
+  j->predictionRevision = learnedRuns;
   Pattern *r = pattern(j->key);
   if (r) {
+    j->seeded = false;
     j->estimateMem = r->mem;
     j->estimateCPU = r->cpu;
     j->learned = true;

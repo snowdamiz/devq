@@ -87,13 +87,15 @@ typedef struct {
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;
+  double blockedSince, fillLimit;
   enum Delay delay;
   int position;
-  uint64_t ticket;
+  unsigned predictionRevision;
+  uint64_t ticket, fillThrough;
   bool launch;
   int stream;
   bool eligible, held, active, observing, child, priority, priorityOnly, material;
-  bool guarded, learnable, seeded, learned, wasParent, seen, pending;
+  bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted;
 } Job;
 
 static Config cfg;
@@ -104,6 +106,7 @@ static bool dry;
 static volatile sig_atomic_t done;
 static double now, booted, lastAdmission = -1e8;
 static unsigned long admitted, queued, released, expired;
+static unsigned long backfilled, adjustedHints;
 static double mono(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 static void onexit(int sig) {
   (void)sig;

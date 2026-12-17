@@ -61,14 +61,57 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-admit-') as tmp:
     (share / 'devqd').symlink_to(root / 'build/devqd')
     browser = state / 'Example.app/Contents/MacOS/Example'
     browser.parent.mkdir(parents=True)
-    for name in (browser, state / 'compiler', state / 'unknown'):
+    for name in (browser, state / 'compiler', state / 'unknown', state / 'large',
+                 state / 'anchor', state / 'medium', state / 'small'):
         shutil.copy2(root / 'build/worker', name)
-    (state / 'profiles').write_text('compiler 1540 1\n')
+    (state / 'profiles').write_text(
+        'compiler 1540 1\nanchor 1000 1\nlarge 1100 1\nmedium 600 1\nsmall 56 1\n')
     try:
         assert request().wait(timeout=3) == 3
         meter(4)
         daemon = start(root / 'build/devqd-lab', 'serve')
         until(lambda: (state / 'waiting').exists())
+        anchor = start(state / 'anchor', 'idle')
+        expect(anchor)
+        large = start(state / 'large', 'idle')
+        expect(anchor, large)
+        small = start(state / 'small', 'idle')
+        expect(anchor, large, small)
+        meter(1)
+        expect(large, small)
+        assert queue()[0]['reason'] == 'memory budget'
+        expect(large)
+        assert os.getpriority(os.PRIO_PROCESS, small.pid) == 10
+        assert large.poll() is None and small.poll() is None
+        until(lambda: 'Backfilled 1 ' in (state / 'status').read_text())
+        stop_fixture(anchor)
+        expect()
+        assert os.getpriority(os.PRIO_PROCESS, large.pid) == 10
+        stop_fixture(large)
+        stop_fixture(small)
+        print('PASS held small worker runs while the blocked head keeps first place and resumes')
+        meter(4)
+        until(lambda: 'VM pressure 4' in (state / 'status').read_text())
+        medium = start(state / 'medium', 'idle')
+        expect(medium)
+        large = start(state / 'large', 'idle')
+        expect(medium, large)
+        meter(1)
+        expect(large)
+        assert queue()[0]['reason'] == 'memory budget'
+        expect()
+        assert medium.poll() is None and os.getpriority(os.PRIO_PROCESS, large.pid) == 10
+        until(lambda: 'Adjusted hints 1' in (state / 'status').read_text())
+        small = start(state / 'small', 'idle')
+        expect(small)
+        assert queue()[0]['reason'] == 'memory budget'
+        stop_fixture(medium)
+        expect()
+        stop_fixture(large)
+        stop_fixture(small)
+        print('PASS near-fit hint adapts once and the full running reservation blocks another start')
+        meter(4)
+        until(lambda: 'VM pressure 4' in (state / 'status').read_text())
         # Started earlier, but only joins once the observation window ends.
         earlier = start(state / 'unknown', 'memory')
         first = request()
