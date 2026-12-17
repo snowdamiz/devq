@@ -38,8 +38,8 @@ def queue():
     return json.loads(sp.check_output([client, 'client', state, 'why', '--json']))['workers']
 
 
-def meter(heat=0, lid=0, pressure=1, swap=0):
-    (state / 'next').write_text(f'2 {swap} 1 {pressure} 0.45 {heat} {lid}')
+def meter(heat=0, lid=0, pressure=1, swap=0, reads=0):
+    (state / 'next').write_text(f'2 {swap} 1 {pressure} 0.45 {heat} {lid} {reads}')
     (state / 'next').replace(state / 'meter')
 
 
@@ -59,8 +59,11 @@ def stopped(p):
 with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
     state = Path(tmp).resolve()
     worker = state / 'compiler'
-    shutil.copy2(root / 'build/worker', worker)
-    (state / 'profiles').write_text('compiler 1150 1\n')
+    anchor = state / 'anchor'
+    learner = state / 'learner'
+    for path in (worker, anchor, learner):
+        shutil.copy2(root / 'build/worker', path)
+    (state / 'profiles').write_text('compiler 1150 1\nanchor 4096 1\n')
     policy = sp.check_output([lab, 'defaults'], text=True).replace('safety 240', 'safety 1')
     (state / 'policy').write_text(policy)
     previous = 'time,controller,interval,cpu,system,load,swap_io,swap_mib,wake_ms,pressure,active,' \
@@ -128,6 +131,47 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
         wait(lambda: 'Safety releases 1' in status())
         assert first.poll() is None and (state / 'held').read_text() == ''
         print('PASS only a healthy Mac can discount a stale reservation for a held worker')
+
+        stop_fixture(first)
+        stop_fixture(next_worker)
+        meter(swap=6)
+        wait(lambda: 'Swap writes 6.0 MiB/s' in status() and 'Managed 0 ' in status())
+        assert 'Admission paced' in status()
+        meter(swap=6, reads=6)
+        wait(lambda: 'Swap reads 6.0 MiB/s' in status())
+        assert 'Admission open' in status() and 'Swap I/O 6.0 MiB/s' in status()
+        meter(swap=80, reads=80)
+        wait(lambda: 'Swap reads 80.0 MiB/s' in status())
+        assert 'Admission waiting' in status()
+        print('PASS equal swap totals distinguish recovery reads from writes and keep the hard stop')
+
+        # Learn an actual lightweight CPU worker. A large idle reservation
+        # holds the queue above budget throughout the following checks.
+        meter()
+        wait(lambda: 'Admission open' in status())
+        patterns = int(status().split('Patterns ')[1].split()[0])
+        sample = start(learner, 'cpu')
+        wait(lambda: os.getpriority(os.PRIO_PROCESS, sample.pid) == 10)
+        stop_fixture(sample)
+        wait(lambda: int(status().split('Patterns ')[1].split()[0]) > patterns)
+        holder = start(anchor, 'idle')
+        wait(lambda: os.getpriority(os.PRIO_PROCESS, holder.pid) == 10)
+        meter(heat=1, pressure=2)
+        wait(lambda: 'VM pressure 2' in status())
+        one = start(learner, 'cpu')
+        wait(lambda: waiting_for(one, 'memory budget'))
+        two = start(learner, 'cpu')
+        wait(lambda: waiting_for(two, 'earlier worker ahead', 4.2))
+        assert stopped(one) and stopped(two) and 'Probes 0' in status()
+        meter(heat=1)
+        wait(lambda: not stopped(one))
+        wait(lambda: 'Probes 1' in status() and waiting_for(two, 'memory budget'))
+        assert stopped(two) and holder.poll() is None
+        stop_fixture(holder)
+        wait(lambda: not stopped(two))
+        wait(lambda: not queue())
+        assert one.poll() is None and two.poll() is None
+        print('PASS only the learned FIFO head probes above budget after memory pressure clears')
     finally:
         for p in reversed(children):
             stop_fixture(p)

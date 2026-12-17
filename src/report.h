@@ -151,8 +151,9 @@ static void status(FILE *out, Meter m) {
   fprintf(out, "  %s   %.0f CPUs, %.1f GiB RAM\n", when, cores, m.ram / 1024);
   fprintf(out,
           "CPU %.1f%%   Load %.2f   Swap I/O %.1f MiB/s   Swap used %.1f GiB   Wake delay %.1f ms  "
-          " VM pressure %d\n",
-          m.cpu * 100, m.load, m.swap, m.usedSwap / 1024, m.lag, m.pressure);
+          " Swap reads %.1f MiB/s   Swap writes %.1f MiB/s   VM pressure %d\n",
+          m.cpu * 100, m.load, m.swap, m.usedSwap / 1024, m.lag, m.swapIn,
+          m.swap - m.swapIn, m.pressure);
   bool memory = waiting && line[0]->delay == MEMORY;
   bool pacedHead = waiting && line[0]->delay == PACE;
   double spacing = m.pace;
@@ -170,8 +171,8 @@ static void status(FILE *out, Meter m) {
           m.budget / 1024, spacing, thermalNames[m.power.thermal], protection(m));
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
-          "Safety releases %lu   Backfilled %lu   Adjusted hints %lu\n",
-          active, waiting, bg, queued, released, expired, backfilled, adjustedHints);
+          "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu\n",
+          active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes);
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"

@@ -381,6 +381,93 @@ static void test_paused_memory(void) {
   puts("PASS FIFO scheduler retires credit on resume before evaluating the next worker");
 }
 
+static void test_recovery(void) {
+  cfg = defaults(15, 49152);
+  Meter m = {.ram = 49152, .wired = 7200, .cache = 12500, .pressure = 1, .cpu = .45,
+             .lag = 3, .load = 14, .swap = 2 * cfg.lowSwap, .power.thermal = FAIR};
+  setlevel(&m);
+  double reduced = m.budget;
+  assert(m.level > 0 && m.cause == SWAP);
+  m.swapIn = m.swap;
+  setlevel(&m);
+  assert(m.level == 0 && m.budget > reduced);
+  for (int i = 0; i < 10; i++) {
+    Meter v = m;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.swapIn = v.swap / 2; break;
+    case 2: v.lag = cfg.goodLag; break;
+    case 3: v.load = cfg.lowLoad; break;
+    case 4: v.cache = cfg.cache - 1; break;
+    case 5: v.power.thermal = SERIOUS; break;
+    case 6: v.power.lidSleep = true; break;
+    case 7: v.cpu = .95; break;
+    case 8: v.pressure = 2; break;
+    case 9: v.swapIn = v.swap * .7; break;
+    }
+    assert(paging_cost(v) == v.swap);
+  }
+  m.swap = m.swapIn = cfg.highSwap;
+  setlevel(&m);
+  assert(m.level == 1 && m.cause == SWAP);
+  m.swap = m.swapIn = cfg.lowSwap;
+  m.cpu = .8;
+  setlevel(&m);
+  double until = 0;
+  apply_power(&m, &until);
+  now = 900;
+  lastAdmission = now - 10;
+  assert(fabs(small_spacing(m, OBSERVE) - .525) < .001);
+  Job medium = {.held = true, .learned = true, .estimateMem = 2000};
+  assert(worker_spacing(&medium, m, true) == OBSERVE / 2);
+  assert(worker_spacing(&medium, m, false) == OBSERVE);
+  medium.learned = false;
+  assert(worker_spacing(&medium, m, true) == OBSERVE);
+  m.manual = true;
+  assert(small_spacing(m, OBSERVE) == OBSERVE);
+  puts("PASS net swap reads ease pacing, writes and full I/O ceiling retain protection");
+
+  m.manual = false;
+  m.cpu = .41;
+  m.swap = m.swapIn = 0;
+  Job head = {.delay = MEMORY, .held = true, .learned = true, .last = now, .mem = 28,
+              .estimateMem = 283};
+  assert(!probe_ready(&head, m, false));
+  now += 4;
+  head.last = now;
+  assert(probe_ready(&head, m, false));
+  for (int i = 0; i < 19; i++) {
+    Meter v = m;
+    Job j = head;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.swap = cfg.lowSwap / 2; break;
+    case 2: v.lag = cfg.goodLag; break;
+    case 3: v.load = cfg.lowLoad; break;
+    case 4: v.cache = cfg.cache + 2 * j.estimateMem - 1; break;
+    case 5: v.power.thermal = SERIOUS; break;
+    case 6: v.power.lidSleep = true; break;
+    case 7: v.cpu = .65; break;
+    case 8: v.pressure = 2; break;
+    case 9: v.level = .01; break;
+    case 10: j.learned = false; break;
+    case 11: j.seeded = true; break;
+    case 12: j.launch = true; break;
+    case 13: j.mem = ramMiB / 64 + 1; break;
+    case 14: j.estimateMem = ramMiB / 64 + 1; break;
+    case 15: j.delay = FIFO; break;
+    case 16: j.last = now - .2; break;
+    case 17: j.mem = 0; break;
+    case 18: break; /* Another probe is still running. */
+    }
+    assert(!probe_ready(&j, v, i == 18) && !j.probeSince);
+    assert(!probe_ready(&j, m, false));
+  }
+  lastAdmission = now - 1;
+  assert(!probe_ready(&head, m, false));
+  puts("PASS over-budget probe requires a stable measured FIFO head and spare cache");
+}
+
 static void test_backfill(void) {
   cores = 15;
   ramMiB = 49152;
@@ -539,6 +626,7 @@ int main(void) {
   test_exit_after_snapshot();
   test_compression();
   test_paused_memory();
+  test_recovery();
   test_backfill();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");

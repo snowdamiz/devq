@@ -260,6 +260,8 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   }
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
+  if (dt <= 0 || dt >= 2)
+    j->probeSince = 0;
   if (j->last > 0 && dt > 0 && dt < 2 && !j->held) {
     double util = fmin(cores, fmax(0, seconds - j->consumed) / dt);
     j->cpu += (1 - exp(-dt / .65)) * (util - j->cpu);
@@ -427,11 +429,11 @@ static double compression_credit(Meter m, double cold) {
      Pace starts as CPU rises instead of losing all savings at 65%. */
   bool cool = m.power.thermal == NOMINAL ||
               (m.power.thermal == FAIR && (m.pressure == 1 || m.cpu < .65) &&
-               m.swap < cfg.lowSwap / 2 && m.cache >= cfg.cache);
+               paging_cost(m) < cfg.lowSwap / 2 && m.cache >= cfg.cache);
   if (m.uncompressed <= m.compressed || m.compressed <= 0 || cold <= 0 ||
       (m.pressure != 1 && m.pressure != 2) ||
       (!cacheOnly && (m.level != 0 || m.cache < cfg.cache)) ||
-      !cool || m.power.lidSleep || m.swap >= cfg.lowSwap ||
+      !cool || m.power.lidSleep || paging_cost(m) >= cfg.lowSwap ||
       m.lag >= cfg.goodLag || m.load >= cfg.lowLoad || m.cpu >= .95)
     return 0;
   return fmin(cold, m.uncompressed) * (1 - m.compressed / m.uncompressed);
@@ -460,25 +462,37 @@ static bool small_waiter(Job *j) {
 }
 static double small_spacing(Meter m, double gap) {
   if (gap <= .2 || m.level != 0 || m.pressure != 1 || m.power.thermal >= SERIOUS ||
-      m.power.lidSleep || m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
+      m.power.lidSleep || m.cache < cfg.cache || paging_cost(m) >= cfg.lowSwap / 2 ||
       m.lag >= cfg.goodLag || m.load >= cfg.lowLoad || m.cpu >= .95)
     return gap;
   double ramp = clamp((m.cpu - .65) / .30);
+  if (!m.manual && m.power.thermal == FAIR)
+    ramp *= ramp;
   double adaptive = .2 + (OBSERVE - .2) * ramp;
   return fmin(gap, fmax(adaptive, observeUntil - lastAdmission));
+}
+/* A learned mid-sized worker that fits without compression can use some
+   of the same ramp. Keep the full window for a launch or a large forecast. */
+static double worker_spacing(Job *j, Meter m, bool fits) {
+  if (small_waiter(j))
+    return small_spacing(m, m.pace);
+  if (fits && m.power.thermal == FAIR && !m.manual && j->held && j->learned &&
+      !j->launch && reserve(j) <= ramMiB / 16 && m.cache >= cfg.cache + reserve(j))
+    return fmax(OBSERVE / 2, small_spacing(m, m.pace));
+  return m.pace;
 }
 static enum Delay capacity(Meter m, double used, double cost, double cpu, double demand,
                            bool empty, Job *j) {
   double restore = wake_cost(j, m);
   double credit = coldCredit - restore;
-  if (used + cost > m.budget && credit > 0 && used - credit + cost <= m.budget &&
+  bool fits = used + cost <= m.budget;
+  if (!fits && credit > 0 && used - credit + cost <= m.budget &&
       (m.power.thermal != FAIR || cost + restore + cfg.cache <= m.cache) &&
       (m.pressure != 2 || cost + restore + cfg.cache / 2 <= m.cache)) {
     used -= credit;
     m.pace = fmax(m.pace, observation_spacing(m));
   }
-  if (small_waiter(j))
-    m.pace = small_spacing(m, m.pace);
+  m.pace = worker_spacing(j, m, fits);
   j->spacing = m.pace;
   return delay_for(m, used, cost, cpu, demand, empty);
 }
@@ -502,7 +516,7 @@ static bool stalled(Job *head, Meter m) {
   bool cautious = m.pressure == 2;
   if (head->delay != MEMORY || m.level != 0 || (m.pressure != 1 && m.pressure != 2) ||
       m.power.thermal >= SERIOUS || m.power.lidSleep || m.cpu >= (cautious ? .65 : .95) ||
-      m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
+      m.cache < cfg.cache || paging_cost(m) >= cfg.lowSwap / 2 ||
       m.lag >= cfg.goodLag || m.load >= cfg.lowLoad) {
     head->blockedSince = 0;
     return false;
@@ -511,6 +525,23 @@ static bool stalled(Job *head, Meter m) {
     head->blockedSince = now;
   return now - head->blockedSince >= 4;
 }
+/* Probe only the FIFO head, never a launch, hint or unfamiliar workload.
+   Require a full quiet window with twice its entire learned peak above
+   the reserve. Charge it normally and allow only one such worker at a time. */
+static bool probe_ready(Job *j, Meter m, bool running) {
+  if (j->delay != MEMORY || !j->held || !j->learned || j->seeded || j->launch || j->pending ||
+      j->last != now || j->mem <= 0 || j->estimateMem <= 0 || reserve(j) > ramMiB / 64 ||
+      m.cache < cfg.cache + 2 * reserve(j) ||
+      running || m.manual || m.level != 0 || m.pressure != 1 || m.budget <= 0 ||
+      m.power.thermal >= SERIOUS || m.power.lidSleep || m.cpu >= .65 ||
+      m.swap >= cfg.lowSwap / 2 || m.lag >= cfg.goodLag || m.load >= cfg.lowLoad) {
+    j->probeSince = 0;
+    return false;
+  }
+  if (!j->probeSince)
+    j->probeSince = now;
+  return now - fmax(j->probeSince, lastAdmission) >= 4;
+}
 /* An optional executable hint can greatly exceed a particular invocation's
    peak. Limit uncertainty to the smaller of real cache surplus and 20% of
    predicted growth. Keep the full reservation after this one start. */
@@ -518,7 +549,7 @@ static double hint_margin(const Job *head, Meter m, double extra) {
   if (!head->seeded || head->learned || !head->held || head->launch ||
       m.pressure != 1 || m.power.thermal != NOMINAL ||
       extra < m.budget / 2 || m.cpu >= .65 || m.swap >= cfg.lowSwap / 10 ||
-      !access("policy.automatic", F_OK) || errno != ENOENT)
+      m.manual)
     return 0;
   return fmin(extra * .2, fmin(cfg.cache * .8, fmax(0, m.cache - cfg.cache)));
 }
@@ -537,7 +568,7 @@ static double fill_room(Job *head, double spare, double running, double need) {
   return fmin(ramMiB / 32, fmin(spare / 2, head->fillLimit - running));
 }
 static void schedule(Meter m) {
-  bool blocked = false, dirty = false;
+  bool blocked = false, dirty = false, runningProbe = false;
   double runningFills = 0, room = 0;
   uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
@@ -545,6 +576,7 @@ static void schedule(Meter m) {
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
+    runningProbe |= j->probe;
     resident += j->mem;
     if (!j->held && (j->guarded || j->priorityOnly || j->child))
       cold += j->cold;
@@ -571,7 +603,7 @@ static void schedule(Meter m) {
       used += charge;
       if (j->backfilled)
         runningFills += charge;
-      if (j->adjusted || j->backfilled)
+      if (j->adjusted || j->backfilled || j->probe)
         resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
       cpu += j->cpu;
       n++;
@@ -630,6 +662,9 @@ static void schedule(Meter m) {
     bool safety = stale_reservations(j, m, resident, extra);
     if (safety)
       j->delay = READY;
+    bool probe = probe_ready(j, m, runningProbe);
+    if (probe)
+      j->delay = READY;
     bool adjusted = false, fill = false;
     if (!blocked && stalled(j, m)) {
       double spare = m.budget - (used - coldCredit);
@@ -638,7 +673,7 @@ static void schedule(Meter m) {
       if (margin > 0 && spare >= need && now - lastAdmission >= 4) {
         adjusted = true;
         j->delay = READY;
-      } else if (now - lastAdmission >= small_spacing(m, observation_spacing(m))) {
+      } else if (!j->probeSince && now - lastAdmission >= small_spacing(m, observation_spacing(m))) {
         /* Under warning pressure or fair heat, include the cache floor
            even for starts that would fit without compression credit. */
         if (m.power.thermal == FAIR)
@@ -685,6 +720,10 @@ static void schedule(Meter m) {
     if (safety) {
       expired++;
       blocked = true;
+    }
+    if (probe) {
+      j->probe = runningProbe = blocked = true;
+      probes++;
     }
     if (fill) {
       j->backfilled = true;

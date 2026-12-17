@@ -1,8 +1,21 @@
+/* During recovery a burst of reads can accompany falling swap usage.
+   Only discount net reads. Fade the discount out as writes or total
+   traffic approach their limits. The hard stop always uses total I/O. */
+static double paging_cost(Meter m) {
+  if (m.manual || m.pressure != 1 || m.power.thermal >= SERIOUS || m.power.lidSleep ||
+      m.swap >= cfg.highSwap || m.swapIn <= 0 || m.swapIn > m.swap || m.cpu >= .95 ||
+      m.cache < cfg.cache || m.lag >= cfg.goodLag || m.load >= cfg.lowLoad)
+    return m.swap;
+  double out = m.swap - m.swapIn;
+  double discount = fmax(0, m.swapIn - out) * clamp(1 - 2 * out / cfg.lowSwap);
+  return m.swap - discount * (1 - m.swap / cfg.highSwap);
+}
+
 /* Allow a busy CPU if work remains responsive. Gate at sustained paging,
    critical VM pressure, wake stalls or a large runnable backlog. */
 static void setlevel(Meter *m) {
   double backlog = clamp((m->load - cfg.lowLoad) / (cfg.highLoad - cfg.lowLoad));
-  double swap = clamp((m->swap - cfg.lowSwap) / (cfg.highSwap - cfg.lowSwap));
+  double swap = clamp((paging_cost(*m) - cfg.lowSwap) / (cfg.highSwap - cfg.lowSwap));
   double lag = clamp((m->lag - cfg.goodLag) / cfg.goodLag);
   double busy = clamp((m->cpu - .65) / .35);
   double cache = cfg.cache > 0 ? clamp(1 - m->cache / cfg.cache) : 0;
@@ -33,14 +46,15 @@ static void apply_power(Meter *m, double *holdUntil) {
     m->pace = fmax(m->pace, OBSERVE);
 }
 static Meter measure(double lag) {
-  static double last, rate, busy, system, holdUntil;
+  static double last, readRate, writeRate, busy, system, holdUntil;
   static bool sampled;
-  static uint64_t io;
+  static uint64_t reads, writes;
   static uint32_t ticks[CPU_STATE_MAX];
   static host_t host;
   if (!host)
     host = mach_host_self();
   Meter m = {.ram = ramMiB, .lag = lag};
+  m.manual = !access("policy.automatic", F_OK) || errno != ENOENT;
   getloadavg(&m.load, 1);
   size_t size = sizeof(m.pressure);
   sysctlbyname("kern.memorystatus_vm_pressure_level", &m.pressure, &size, NULL, 0);
@@ -87,21 +101,25 @@ static Meter measure(double lag) {
     m.uncompressed = v.total_uncompressed_pages_in_compressor * scale;
 #endif
     m.cache = (v.external_page_count + (double)v.free_count) * scale;
-    uint64_t total = v.swapins + v.swapouts;
-    if (valid && total >= io)
-      rate += a * ((total - io) * scale / dt - rate);
-    else
-      rate = 0;
-    io = total;
+    if (valid && v.swapins >= reads && v.swapouts >= writes) {
+      readRate += a * ((v.swapins - reads) * scale / dt - readRate);
+      writeRate += a * ((v.swapouts - writes) * scale / dt - writeRate);
+      m.swapIn = readRate;
+    } else {
+      readRate = writeRate = 0;
+    }
+    reads = v.swapins;
+    writes = v.swapouts;
     last = now;
   }
-  m.swap = rate;
+  m.swap = readRate + writeRate;
 #ifdef LAB
   FILE *f = fopen("meter", "r");
   if (f) {
     int heat = 0, lid = 0;
-    int fields = fscanf(f, "%lf %lf %lf %d %lf %d %d", &m.load, &m.swap, &m.lag, &m.pressure,
-                        &m.cpu, &heat, &lid);
+    m.swapIn = 0;
+    int fields = fscanf(f, "%lf %lf %lf %d %lf %d %d %lf", &m.load, &m.swap, &m.lag, &m.pressure,
+                        &m.cpu, &heat, &lid, &m.swapIn);
     fclose(f);
     if (fields < 5 || heat < NOMINAL || heat > CRITICAL || lid < 0 || lid > 1)
       exit(6);
