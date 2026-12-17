@@ -1,17 +1,18 @@
 import CoreGraphics
 import Foundation
 
-struct PanelDrag {
+struct PanelPlacement {
+  static let size = CGSize(width: 390, height: 578)
   let origin: CGPoint
-  let grab: CGPoint
-  private(set) var moving = false
 
-  // Keep the same point under the cursor even as the window crosses displays.
-  mutating func position(at pointer: CGPoint) -> CGPoint? {
-    let next = CGPoint(x: pointer.x - grab.x, y: pointer.y - grab.y)
-    guard moving || hypot(next.x - origin.x, next.y - origin.y) >= 3 else { return nil }
-    moving = true
-    return next
+  init(button: CGRect, visible: CGRect) {
+    let x = min(button.midX - Self.size.width / 2, visible.maxX - Self.size.width - 6)
+    let y = min(button.minY, visible.maxY) - Self.size.height - 6
+    origin = CGPoint(x: max(visible.minX + 6, x), y: max(visible.minY, y))
+  }
+
+  func hasDetached(at point: CGPoint) -> Bool {
+    hypot(point.x - origin.x, point.y - origin.y) >= 3
   }
 }
 

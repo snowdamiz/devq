@@ -24,9 +24,42 @@ final class Dashboard: ObservableObject {
   var open = false
   var updateItem: ((Snapshot) -> Void)?
   var quit: () -> Void = {}
+  var close: () -> Void = {}
   var lastRead: Date = .distantPast
 
+  private var reading = false
+  private var revision = 0
+
+  func poll() {
+    guard !reading else { return }
+    reading = true
+    let requested = revision
+    let range = window
+    let readSamples = open && Date().timeIntervalSince(lastRead) >= 3.8
+    let readPolicy = open && !editing
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      let snap = Local.snapshot()
+      let history = readSamples ? Local.samples(window: range) : nil
+      let limits = readPolicy ? Policy(directory: Local.directory) : nil
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.reading = false
+        // An explicit refresh wins over a pending read.
+        guard self.revision == requested else { return }
+        self.updateItem?(snap)
+        guard self.open else { return }
+        self.current = snap
+        if readPolicy && !self.editing { self.policy = limits }
+        if let history, self.window == range {
+          self.samples = history
+          self.lastRead = Date()
+        }
+      }
+    }
+  }
+
   func refresh(_ force: Bool = false) {
+    revision &+= 1
     let snap = Local.snapshot()
     updateItem?(snap)
     guard open else { return }
@@ -430,7 +463,7 @@ struct Workers: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         ScrollView {
-          VStack(spacing: 0) {
+          LazyVStack(spacing: 0) {
             ForEach(groups[model.tab]) { w in WorkerRow(w: w) }
           }
         }.padding(.horizontal, -6).id(model.tab)

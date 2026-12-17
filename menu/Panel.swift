@@ -1,9 +1,12 @@
 import AppKit
 import SwiftUI
 
-struct DragSurface: NSViewRepresentable {
+private struct DragSurface: NSViewRepresentable {
   final class Handle: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) {
+      window?.performDrag(with: event)
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() {
       addCursorRect(bounds, cursor: .openHand)
@@ -309,8 +312,19 @@ struct PopoverView: View {
         overview
       }
     }.padding(.horizontal, 21).padding(.top, 17).padding(.bottom, 17)
-      .frame(width: 390, height: 578, alignment: .top)
+      .frame(width: PanelPlacement.size.width, height: PanelPlacement.size.height, alignment: .top)
       .overlay(alignment: .top) { Grip(floating: model.floating) }
+      .overlay(alignment: .topLeading) {
+        if model.floating {
+          Button(action: model.close) {
+            Image(systemName: "xmark.circle.fill")
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(.secondary)
+              .frame(width: 24, height: 24).contentShape(Circle())
+          }.buttonStyle(.plain).help("Close widget").accessibilityLabel("Close widget")
+            .keyboardShortcut("w").padding(7).transition(.opacity)
+        }
+      }
       .background {
         ZStack {
           Rectangle().fill(.ultraThinMaterial)
@@ -324,6 +338,11 @@ struct PopoverView: View {
             colors: [Color(red: 0.14, green: 0.68, blue: 1).opacity(dark ? 0.105 : 0.085), .clear],
             center: .init(x: 1.06, y: 0.28), startRadius: 0, endRadius: 250)
         }
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+          .strokeBorder(.primary.opacity(0.13), lineWidth: 0.75).allowsHitTesting(false)
       }
   }
 }

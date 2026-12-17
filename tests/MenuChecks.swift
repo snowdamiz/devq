@@ -3,14 +3,25 @@ import Foundation
 
 @main struct Checks {
   static func main() throws {
-    let origin = CGPoint(x: -820, y: 766)
-    var drag = PanelDrag(origin: origin, grab: CGPoint(x: 206, y: 582))
-    precondition(drag.position(at: CGPoint(x: -615, y: 1349)) == nil)
-    precondition(drag.position(at: CGPoint(x: -620, y: 1340)) == CGPoint(x: -826, y: 758))
-    precondition(drag.position(at: CGPoint(x: -758, y: 1154)) == CGPoint(x: -964, y: 572))
-    precondition(drag.position(at: CGPoint(x: -614, y: 1348)) == origin)
-    precondition(drag.position(at: CGPoint(x: 340, y: 720)) == CGPoint(x: 134, y: 138))
-    print("PASS live panel movement, click tolerance, reversal and cross-display coordinates")
+    let visible = CGRect(x: -1920, y: 20, width: 1920, height: 1030)
+    func layout(_ x: CGFloat) -> PanelPlacement {
+      PanelPlacement(button: CGRect(x: x, y: 1050, width: 40, height: 30), visible: visible)
+    }
+    let placement = layout(-520)
+    precondition(placement.origin == CGPoint(x: -695, y: 466))
+    precondition(layout(-1920).origin.x == -1914)
+    precondition(layout(-40).origin.x == -396)
+    let primary = PanelPlacement(
+      button: CGRect(x: 695, y: 949, width: 42, height: 33),
+      visible: CGRect(x: 0, y: 70, width: 1512, height: 879))
+    precondition(primary.origin == CGPoint(x: 521, y: 365))
+    print("PASS menu placement within display edges on primary and secondary monitors")
+    precondition(!placement.hasDetached(at: placement.origin))
+    precondition(!placement.hasDetached(at: CGPoint(x: -694, y: 467)))
+    precondition(placement.hasDetached(at: CGPoint(x: -690, y: 466)))
+    precondition(placement.hasDetached(at: CGPoint(x: -695, y: 456)))
+    precondition(placement.hasDetached(at: primary.origin))
+    print("PASS initial positioning and rounding stay attached while a real move detaches")
     let input = """
       DevQ 2  2026-01-01 12:34:00 UTC   8 CPUs, 16.0 GiB RAM
       CPU 93.7%   Load 13.00   Swap I/O 0.2 MiB/s   Swap used 1.9 GiB   Wake delay 2.8 ms   VM pressure 1

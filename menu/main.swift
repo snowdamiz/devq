@@ -1,15 +1,25 @@
 import AppKit
 import SwiftUI
 
-final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+// The same window opens below the status item and becomes the floating widget.
+// AppKit owns the entire drag. Its origin is set only while the window is hidden.
+final class DashboardPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  var cancel: () -> Void = {}
+
+  override func cancelOperation(_ sender: Any?) { cancel() }
+}
+
+final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let model = Dashboard()
-  let pop = NSPopover()
   var item: NSStatusItem!
   var timer: Timer?
   var renderWindow: NSWindow?
   var host: NSHostingController<PopoverView>!
-  private var drag: PanelDrag?
-  private var mouseMonitor: Any?
+  private let panel = DashboardPanel(
+    contentRect: NSRect(origin: .zero, size: PanelPlacement.size),
+    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+  private var anchor: PanelPlacement?
 
   func applicationDidFinishLaunching(_ note: Notification) {
     let args = CommandLine.arguments
@@ -38,20 +48,37 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     model.quit = { NSApp.terminate(nil) }
     host = NSHostingController(rootView: PopoverView(model: model))
-    pop.contentViewController = host
-    pop.contentSize = NSSize(width: 390, height: 578)
-    pop.behavior = .transient
-    pop.delegate = self
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.hidesOnDeactivate = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.isMovable = true
+    panel.isMovableByWindowBackground = false
+    panel.isReleasedWhenClosed = false
+    panel.isRestorable = false
+    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    panel.title = "DevQ"
+    panel.delegate = self
+    panel.cancel = { [weak self] in
+      guard let self else { return }
+      if self.model.editing && !self.model.applying {
+        self.model.editing = false
+      } else if !self.model.applying {
+        self.dismiss()
+      }
+    }
+    model.close = { [weak self] in self?.dismiss() }
     model.refresh()
     timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-      self?.model.refresh()
+      self?.model.poll()
     }
     timer?.tolerance = 0.2
     if args.count == 3 && args[1] == "--capture" {
       model.open = true
       model.refresh(true)
       model.tab = model.current.initialTab
-      pop.contentViewController = nil
       let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor })
       let panel = NSWindow(
         contentRect: NSRect(x: 120, y: 140, width: 390, height: 578), styleMask: .borderless,
@@ -67,89 +94,53 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         self.capture(URL(fileURLWithPath: args[2]), step: 0)
       }
-    } else if args.contains("--show") {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() }
+    } else {
+      panel.contentViewController = host
+      if args.contains("--show") {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() }
+      }
     }
   }
 
   func show() {
-    guard !pop.isDetached, !pop.isShown, let button = item.button else { return }
+    guard !panel.isVisible, let button = item.button, let bar = button.window,
+      let screen = bar.screen else { return }
+    let rect = bar.convertToScreen(button.convert(button.bounds, to: nil))
+    let placement = PanelPlacement(button: rect, visible: screen.visibleFrame)
     model.open = true
     model.refresh(true)
     if !model.editing { model.tab = model.current.initialTab }
-    pop.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-    pop.contentViewController?.view.window?.makeKey()
+    panel.setFrameOrigin(placement.origin)
+    anchor = placement
+    panel.makeKeyAndOrderFront(nil)
   }
 
-  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
-  {
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     show()
     return false
   }
 
   @objc func toggle() {
-    if pop.isShown || pop.isDetached { pop.performClose(nil) } else { show() }
+    if panel.isVisible { dismiss() } else { show() }
   }
 
-  func popoverShouldDetach(_ popover: NSPopover) -> Bool { true }
-
-  func popoverDidShow(_ note: Notification) {
-    guard mouseMonitor == nil else { return }
-    mouseMonitor = NSEvent.addLocalMonitorForEvents(
-      matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
-    ) { [weak self] event in
-      guard let self else { return event }
-      return self.trackDrag(event)
-    }
+  func windowDidMove(_ notification: Notification) {
+    guard panel.isVisible, let anchor, anchor.hasDetached(at: panel.frame.origin) else { return }
+    self.anchor = nil
+    let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    withAnimation(reduce ? nil : .easeOut(duration: 0.15)) { model.floating = true }
   }
 
-  private func trackDrag(_ event: NSEvent) -> NSEvent? {
-    if event.type == .leftMouseDown { drag = nil }
-    guard let window = event.window, window === host.view.window else { return event }
-    let point = event.locationInWindow
-    if event.type == .leftMouseDown {
-      if window.contentView?.hitTest(point) is DragSurface.Handle {
-        drag = PanelDrag(origin: window.frame.origin, grab: point)
-      } else if model.floating && !window.isKeyWindow {
-        // Give SwiftUI controls the first click after working in another app.
-        window.makeKey()
-      }
-    }
-    guard drag != nil else { return event }
-
-    if event.type == .leftMouseDragged {
-      let pointer = window.convertPoint(toScreen: point)
-      if let origin = drag?.position(at: pointer) {
-        let frame = NSRect(origin: origin, size: window.frame.size)
-        let screen = NSScreen.screens.first { $0.frame.contains(pointer) }
-        window.setFrameOrigin(window.constrainFrameRect(frame, to: screen).origin)
-      }
-    } else if event.type == .leftMouseUp {
-      drag = nil
-    }
-
-    // AppKit handles the initial tear-off. Once floating, only our grip moves the window.
-    return model.floating ? nil : event
+  func windowDidResignKey(_ notification: Notification) {
+    if !model.floating { dismiss() }
   }
 
-  func popoverDidDetach(_ popover: NSPopover) {
-    guard let window = host.view.window else { return }
-    window.level = .floating
-    window.hidesOnDeactivate = false
-    // Make room for the native close button without moving the rest of the panel.
-    withAnimation(popover.animates ? .easeOut(duration: 0.18) : nil) {
-      model.floating = true
-    }
-  }
-
-  func popoverDidClose(_ note: Notification) {
-    if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-    mouseMonitor = nil
-    drag = nil
-    if model.floating { host.view.window?.orderOut(nil) }
-    model.floating = false
+  private func dismiss() {
+    guard model.open else { return }
     model.open = false
+    anchor = nil
+    panel.orderOut(nil)
+    model.floating = false
     if !model.applying { model.editing = false }
   }
 
