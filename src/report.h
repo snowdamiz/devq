@@ -158,10 +158,8 @@ static void status(FILE *out, Meter m) {
   double spacing = m.pace;
   if (pacedHead) {
     Job *head = line[0];
-    double extra = reserve(head) - (head->held ? head->mem : 0);
-    if (coldCredit > 0 && charged + extra > m.budget && charged - coldCredit + extra <= m.budget)
-      spacing = fmax(spacing, observation_spacing(m));
-    else if (head->launch && now - lastLaunch < OBSERVE)
+    spacing = head->spacing;
+    if (head->launch && now - lastLaunch < OBSERVE)
       spacing = fmax(spacing, OBSERVE);
     else
       spacing = fmax(spacing, backlog_spacing(m));
@@ -232,7 +230,7 @@ static void record_metrics(Meter m) {
     return;
   int active = 0, waiting = nWaiting;
   double oldest = waiting ? now - line[0]->queued : 0, used = browserMem;
-  double head = waiting ? reserve(line[0]) - line[0]->mem : 0;
+  double head = waiting ? reserve(line[0]) - line[0]->mem + wake_cost(line[0], m) : 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (j->held)

@@ -60,6 +60,7 @@ static bool resume_held(Job *j) {
 static bool release(Job *j) {
   if (!j->held || dry)
     return true;
+  j->quietSince = j->cold = 0;
   if (!resume_held(j)) {
     j->pending = true;
     j->delay = RELEASE_PENDING;
@@ -132,6 +133,7 @@ static bool park(Job *j) {
   if (!can_park(j) || !(j->instance = instance_tag(j->pid)))
     return false;
   j->held = true;
+  j->quietSince = j->cold = 0;
   j->queued = now;
   if (!journal() || !can_park(j) || instance_tag(j->pid) != j->instance ||
       kill(j->pid, SIGSTOP)) {
@@ -242,8 +244,10 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   }
   struct rusage_info_v2 r = {0};
   if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) != 0) {
-    if (old && j->held)
+    if (old && j->held) {
+      j->quietSince = j->cold = 0;
       return true;
+    }
     if (old && !old->held)
       old->seen = false; /* Check for exit even if it raced the final usage read. */
     return false;
@@ -262,7 +266,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->peakCPU = fmax(j->peakCPU, j->cpu);
   }
   j->mem = r.ri_phys_footprint / MIB;
-  j->cold = cold_pages(&j->quietSince, j->held ? 0 : dt, seconds - j->consumed, j->mem,
+  j->cold = cold_pages(&j->quietSince, dt, seconds - j->consumed, j->mem,
                        r.ri_resident_size / MIB);
   j->peakMem = fmax(j->peakMem, j->mem);
   j->consumed = seconds;
@@ -386,12 +390,12 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
                             bool empty) {
   if (m.level >= 1)
     return m.cause;
-  if (now - lastAdmission < m.pace)
-    return PACE;
   bool first = empty && m.level == 0 && m.pressure == 1 && m.power.thermal == NOMINAL &&
                used < cfg.cache && used < m.budget;
   if (used + cost > m.budget && !first)
     return MEMORY;
+  if (now - lastAdmission < m.pace)
+    return PACE;
   /* CPU forecasts only delay admission during contention, so productive
      saturation alone cannot close the queue. */
   if (!empty && m.level > 0 && m.cpu > .95 && cpu + demand > cores &&
@@ -411,21 +415,19 @@ static bool can_review(const Job *j, Meter m, double resident, double extra) {
 static bool stale_reservations(const Job *j, Meter m, double resident, double extra) {
   return now - lastAdmission >= 4 && can_review(j, m, resident, extra);
 }
-/* Sleeping parents can wait on queued children. Estimate their physical
-   cost using the system compression ratio, capped by actual savings across
-   the Mac. Never subtract a reservation, a waiter's pages or a hot task.
-   Only use this estimate with spare CPU and stable resource readings. */
-static double coldCredit;
+/* Estimate the cost of quiet nonresident pages using system-wide savings.
+   Keep forecasts and resident pages fully charged. */
+static double coldTotal, coldCredit;
 static double compression_credit(Meter m, double cold) {
   /* A small cache shortfall already reduces the budget in setlevel.
      Keep that reduction and the pacing instead of counting it twice. */
   bool cacheOnly = m.pressure == 2 && m.cause == CACHE && m.level < 1 &&
                    m.cache >= cfg.cache / 2 && m.swap < cfg.lowSwap / 2;
-  /* Fair temperature paces starts. Only use the estimate there with
-     low CPU demand, little paging and room for the entire reserve. */
+  /* Fair temperature still requires little paging and the entire reserve.
+     Pace starts as CPU rises instead of losing all savings at 65%. */
   bool cool = m.power.thermal == NOMINAL ||
-              (m.power.thermal == FAIR && m.cpu < .65 && m.swap < cfg.lowSwap / 2 &&
-               m.cache >= cfg.cache);
+              (m.power.thermal == FAIR && (m.pressure == 1 || m.cpu < .65) &&
+               m.swap < cfg.lowSwap / 2 && m.cache >= cfg.cache);
   if (m.uncompressed <= m.compressed || m.compressed <= 0 || cold <= 0 ||
       (m.pressure != 1 && m.pressure != 2) ||
       (!cacheOnly && (m.level != 0 || m.cache < cfg.cache)) ||
@@ -434,19 +436,51 @@ static double compression_credit(Meter m, double cold) {
     return 0;
   return fmin(cold, m.uncompressed) * (1 - m.compressed / m.uncompressed);
 }
+static void account_cold(Meter m, double cold) {
+  coldTotal = fmax(0, cold);
+  coldCredit = compression_credit(m, coldTotal);
+}
+static double held_cold(const Job *j) {
+  return j->held && !j->pending ? j->cold : 0;
+}
+/* Remove this worker from the pool before testing its full reservation.
+   At the system cap, other sleepers can still use the remaining savings. */
+static double wake_cost(const Job *j, Meter m) {
+  double cold = held_cold(j);
+  return cold > 0 ? coldCredit - compression_credit(m, coldTotal - cold) : 0;
+}
 static double observation_spacing(Meter m) {
   return (m.pressure == 2 || m.power.thermal == FAIR) ? 4 : OBSERVE;
 }
+/* Shorten the gap only for small queued workers with measured headroom.
+   Give a large start or a cooperative launcher time to change the readings. */
+static double observeUntil;
+static bool small_waiter(Job *j) {
+  return j->held && !j->launch && reserve(j) <= ramMiB / 32;
+}
+static double small_spacing(Meter m, double gap) {
+  if (gap <= .2 || m.level != 0 || m.pressure != 1 || m.power.thermal >= SERIOUS ||
+      m.power.lidSleep || m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
+      m.lag >= cfg.goodLag || m.load >= cfg.lowLoad || m.cpu >= .95)
+    return gap;
+  double ramp = clamp((m.cpu - .65) / .30);
+  double adaptive = .2 + (OBSERVE - .2) * ramp;
+  return fmin(gap, fmax(adaptive, observeUntil - lastAdmission));
+}
 static enum Delay capacity(Meter m, double used, double cost, double cpu, double demand,
-                           bool empty, double credit) {
-  enum Delay delay = delay_for(m, used, cost, cpu, demand, empty);
-  if (delay != MEMORY || credit <= 0 || used - credit + cost > m.budget ||
-      (m.power.thermal == FAIR && cost + cfg.cache > m.cache) ||
-      (m.pressure == 2 && cost + cfg.cache / 2 > m.cache))
-    return delay;
-  /* Admit one at a time, then observe the actual cost before another
-     start. Use the full smoothing window under a VM warning or fair heat. */
-  return now - lastAdmission < observation_spacing(m) ? PACE : READY;
+                           bool empty, Job *j) {
+  double restore = wake_cost(j, m);
+  double credit = coldCredit - restore;
+  if (used + cost > m.budget && credit > 0 && used - credit + cost <= m.budget &&
+      (m.power.thermal != FAIR || cost + restore + cfg.cache <= m.cache) &&
+      (m.pressure != 2 || cost + restore + cfg.cache / 2 <= m.cache)) {
+    used -= credit;
+    m.pace = fmax(m.pace, observation_spacing(m));
+  }
+  if (small_waiter(j))
+    m.pace = small_spacing(m, m.pace);
+  j->spacing = m.pace;
+  return delay_for(m, used, cost, cpu, demand, empty);
 }
 /* Recheck the Mac between releases instead of draining a backlog from a
    single snapshot. Near saturation give a resumed job time to ramp up. */
@@ -465,7 +499,7 @@ static enum Delay pace_waiter(const Job *j, Meter m, enum Delay delay) {
 /* A healthy, continuous memory stall is different from a hold for pressure,
    heat or pacing. Give the head the first chance on every scan. */
 static bool stalled(Job *head, Meter m) {
-  bool cautious = m.pressure == 2 || m.power.thermal == FAIR;
+  bool cautious = m.pressure == 2;
   if (head->delay != MEMORY || m.level != 0 || (m.pressure != 1 && m.pressure != 2) ||
       m.power.thermal >= SERIOUS || m.power.lidSleep || m.cpu >= (cautious ? .65 : .95) ||
       m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
@@ -492,7 +526,7 @@ static double hint_margin(const Job *head, Meter m, double extra) {
    belong to the head. As soon as draining current backfills would suffice,
    stop replacing them, even if more small workers keep arriving. */
 static double fill_room(Job *head, double spare, double running, double need) {
-  if (spare <= 0 || spare + running >= need || now - lastAdmission < OBSERVE)
+  if (spare <= 0 || spare + running >= need || now - lastAdmission < .2)
     return 0;
   /* Freeze the eligible tickets too. Reopen only after the whole group
      drains and the head has had a quiet window to claim the freed memory. */
@@ -544,7 +578,6 @@ static void schedule(Meter m) {
       priority(j);
     }
   }
-  coldCredit = compression_credit(m, cold);
   /* One admission order across both types of work. The first eligible scan
      assigns a ticket. Workers discovered together are already in birth order.
      Observation time before joining never moves a worker ahead of a waiter. */
@@ -560,9 +593,10 @@ static void schedule(Meter m) {
   }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held)
+    if (j->held) {
       used += j->mem;
-    else if (j->active || !j->material || j->observing)
+      cold += held_cold(j);
+    } else if (j->active || !j->material || j->observing)
       continue;
     if (!j->ticket) {
       /* Interleave new arrivals within the scan by birth, preserving socket
@@ -576,6 +610,7 @@ static void schedule(Meter m) {
     }
     line[candidates++] = j;
   }
+  account_cold(m, cold);
   for (int i = nextLaunch; i < nLaunches; i++)
     if (!launches[i].ticket)
       launches[i].ticket = ++nextTicket;
@@ -590,7 +625,7 @@ static void schedule(Meter m) {
     double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? FIFO
-                          : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, coldCredit);
+                          : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);
     j->delay = pace_waiter(j, m, j->delay);
     bool safety = stale_reservations(j, m, resident, extra);
     if (safety)
@@ -599,11 +634,11 @@ static void schedule(Meter m) {
     if (!blocked && stalled(j, m)) {
       double spare = m.budget - (used - coldCredit);
       double margin = hint_margin(j, m, extra);
-      double need = extra - margin;
+      double need = extra + wake_cost(j, m) - margin;
       if (margin > 0 && spare >= need && now - lastAdmission >= 4) {
         adjusted = true;
         j->delay = READY;
-      } else if (now - lastAdmission >= observation_spacing(m)) {
+      } else if (now - lastAdmission >= small_spacing(m, observation_spacing(m))) {
         /* Under warning pressure or fair heat, include the cache floor
            even for starts that would fit without compression credit. */
         if (m.power.thermal == FAIR)
@@ -617,11 +652,12 @@ static void schedule(Meter m) {
       }
     } else if (blocked && room > 0 && j->delay == FIFO && j->held && !j->launch &&
                j->ticket <= through && reserve(j) <= room &&
-               capacity(m, used, extra, cpu, demand, false, coldCredit) == READY) {
+               capacity(m, used, extra, cpu, demand, false, j) == READY) {
       fill = true;
       j->delay = READY;
       room = 0;
     }
+    bool small = small_waiter(j);
     if (j->launch) {
       if (!notify_launch(j))
         continue;
@@ -632,6 +668,7 @@ static void schedule(Meter m) {
       } else if (!j->position)
         queued++;
     } else if (j->delay == READY && j->held) {
+      account_cold(m, coldTotal - held_cold(j));
       if (release(j))
         dirty = true;
     } else if (j->delay != READY && !j->held && !park(j)) {
@@ -658,6 +695,8 @@ static void schedule(Meter m) {
       adjustedHints++;
     }
     room = 0;
+    if (!small)
+      observeUntil = now + OBSERVE;
     j->active = true;
     j->admitted = lastAdmission = now;
     admitted++;
