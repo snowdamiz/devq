@@ -65,7 +65,7 @@ static bool sponsor(const char *n) {
 static bool protected_name(const char *s) {
   return shell(s) || sponsor(s) ||
          IS(s, "devqd", "devqd-lab", "launchd", "ssh", "sshd", "sudo", "login", "su", "tmux",
-            "screen", "node_repl", "browse", "codex-code-mode-host", "git", "git-remote-https",
+            "screen", "node_repl", "browse", "codex-code-mode-host", "git-remote-https",
             "postgres", "redis-server", "docker", "docker-compose", "Dock", "Finder",
             "WindowServer", "Terminal", "taskpolicy", "timeout", "xargs", "caffeinate", "osascript",
             "open", "npm", "npx", "pnpm", "yarn", "make", "ninja") ||
@@ -142,6 +142,58 @@ static enum Scope scope(pid_t pid) {
       return BATCH;
   return p->kp_eproc.e_ppid > 1 ? INDIRECT : IGNORE;
 }
+/* Only leaf readers can be stopped. A writer, network transfer, hook or
+   nested Git helper may already own a lock or be feeding a live protocol. */
+enum GitMode { GIT_SKIP, GIT_READER, GIT_BEFORE_EXEC };
+static enum GitMode git_mode(int ac, char **av) {
+  int i = 1;
+  while (i < ac && av[i][0] == '-') {
+    const char *opt = av[i++];
+    if (IS(opt, "-C", "-c", "--git-dir", "--work-tree"))
+      i++;
+    else if (!IS(opt, "--no-pager", "--no-optional-locks", "-P") &&
+             strncmp(opt, "--git-dir=", 10) && strncmp(opt, "--work-tree=", 12))
+      return GIT_SKIP;
+  }
+  if (i >= ac)
+    return GIT_SKIP;
+  if (IS(av[i], "fetch", "clone", "gc", "repack", "maintenance", "index-pack", "pack-objects",
+         "multi-pack-index", "commit-graph", "fsck"))
+    return GIT_BEFORE_EXEC;
+  if (!IS(av[i], "log", "rev-list", "grep", "blame", "show", "ls-tree", "shortlog"))
+    return GIT_SKIP;
+  for (i++; i < ac; i++)
+    if (IS(av[i], "--output", "--open-files-in-pager", "--ext-diff", "-O") ||
+        !strncmp(av[i], "--output=", 9))
+      return GIT_BEFORE_EXEC;
+  return GIT_READER;
+}
+static bool inside_git(pid_t pid) {
+  for (int depth = 0; pid > 1 && depth < 48; depth++) {
+    struct kinfo_proc *k = lookup(pid);
+    if (!k)
+      return true;
+    const char *name = k->kp_proc.p_comm;
+    if (EQ(name, "git") || !strncmp(name, "git-", 4))
+      return true;
+    if (sponsor(name) || (k->kp_eproc.e_flag & EPROC_SLEADER))
+      break;
+    pid = k->kp_eproc.e_ppid;
+  }
+  return false;
+}
+static bool test_image(const char *name) {
+  return IS(name, "bun", "bun.native");
+}
+static bool test_command(const char *exe, int ac, char **av) {
+  if (ac < 2 || !test_image(exe) || !test_image(base(av[0])) || !EQ(av[1], "test") ||
+      interactive_args(ac, av))
+    return false;
+  for (int i = 2; i < ac; i++)
+    if (EQ(av[i], "--hot") || !strncmp(av[i], "--inspect", 9))
+      return false;
+  return true;
+}
 static bool identify(Job *j, const char *path, bool browser) {
   static char buf[1048576];
   char *av[48];
@@ -178,9 +230,16 @@ static bool identify(Job *j, const char *path, bool browser) {
     memset_s(buf, sizeof(buf), 0, len);
     return ac > 0 && automated && !helper;
   }
+  bool complete = ac == n && ac <= (int)COUNT(av);
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
+  j->detachedTest = complete && test_command(j->exe, ac, av);
+  if (EQ(j->exe, "git")) {
+    enum GitMode mode = git_mode(ac, av);
+    ok = ok && mode != GIT_SKIP && EQ(base(av[0]), "git");
+    j->gitReader = complete && mode == GIT_READER;
+  }
   if (ok) {
     j->image = tag(path, strlen(path));
     j->key = signature(j->exe, ac, av);
@@ -213,6 +272,15 @@ static Job *find(Job *arr, int n, pid_t pid) {
 
 #ifdef LAB
 static bool in_lab(pid_t pid) {
+  /* Reparented fixtures have no ancestry. Restrict these to this exact
+     sandbox's own bin/bun executable, even with concurrent labs. */
+  struct kinfo_proc *self = lookup(pid);
+  if (self && self->kp_eproc.e_ppid == 1 && test_image(self->kp_proc.p_comm)) {
+    char cwd[PATH_MAX], path[PROC_PIDPATHINFO_MAXSIZE];
+    return getcwd(cwd, sizeof(cwd)) && HAS(cwd, "/devq-sandbox-") &&
+           proc_pidpath(pid, path, sizeof(path)) > 0 && !strncmp(path, cwd, strlen(cwd)) &&
+           EQ(path + strlen(cwd), "/bin/bun");
+  }
   for (int depth = 0; pid > 1 && depth < 9; depth++) {
     struct kinfo_proc *p = lookup(pid);
     if (!p)

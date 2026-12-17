@@ -92,7 +92,7 @@ typedef struct {
   int position;
   unsigned predictionRevision;
   uint64_t ticket, fillThrough;
-  bool launch;
+  bool launch, gitLaunch, detachedTest, gitReader;
   int stream;
   bool eligible, held, active, observing, child, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted;

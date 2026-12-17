@@ -10,13 +10,16 @@ HOME = Path.home().resolve()
 START = b"<!-- devq:begin -->"
 END = b"<!-- devq:end -->"
 PREVIOUS = {
+    "57c7079bb8c5f245461bf32cb7a0c1213a922aa31e0fc20bcb58bd7eb783ff7a",
     "75b7de4837b487601f03b036b5837484d811f18f79d33c174a7e08372dd619bf",
     "5f362a9ae059a9287f034d069e56f05c56f405d8d7838036d5375b62c4cfef33",
 }
 GUIDE = b"""<!-- devq:begin -->
 ## Local Mac workload queue
 
-DevQ can pause heavy background workers. For long builds, checks and tests use `~/.local/bin/devq run -- COMMAND [ARGS...]` once, when compatible with the requested command and permissions. It reports waits and releases on stderr. Preserve exact commands and raw streams when required.
+DevQ can pause heavy background workers. For long builds, checks, tests and heavy Git operations such as history searches, fetches and clones, use `~/.local/bin/devq run -- COMMAND [ARGS...]` once, when compatible with the requested command and permissions. It reports waits and releases on stderr. Preserve exact commands and raw streams when required.
+
+Keep the wrapper alive until the command exits. For parallel or detached tests, wrap each worker at launch. Checking the queue afterward does not request admission. Wrapped Git operations can wait before Git starts.
 
 Before retrying silent work, check `~/.local/bin/devq why PID` with the command's local PID or its dedicated wrapper PID. Never use a tool session ID or a shared agent PID. Without a PID, `~/.local/bin/devq why` lists the whole account. Verify the worker belongs to your command before attributing a delay to DevQ.
 

@@ -58,6 +58,18 @@ import Foundation
     precondition(browser.jobs[0].tree && browser.jobs[0].name == "Google Chrome")
     precondition(browser.jobs[0].detail == "7 processes · via PID 9876")
     precondition(browser.others.count == 1 && browser.others[0].id == 43789)
+    precondition(browser.systemCPU == nil && browser.unassignedPercent == 0)
+    let sample = Snapshot("""
+      DevQ 2  2026-01-01 12:34:00 UTC   15 CPUs, 48.0 GiB RAM
+      CPU 98.0%   Load 30.00   Swap I/O 45.0 MiB/s   Swap used 3.0 GiB   Wake delay 3.0 ms   VM pressure 2
+      Admission waiting   Estimated budget 32.4 GiB   Spacing 1.50s
+      Managed 1   Waiting 0
+      Observing 0   Light 0   Accounted 1   Patterns 3   Jobs 33.1%   Other 18.4%   System 35.2%   Unassigned 11.3%   Charged 52.2 GiB
+        PID  State       CPU cores    MiB  Prediction        Executable
+      """)
+    precondition(sample.jobPercent == 33 && sample.systemPercent == 35 && sample.otherPercent == 18)
+    precondition(sample.unassignedPercent == 12 && sample.charged == 52.2)
+    print("PASS non-overlapping CPU shares sum to the displayed total and legacy reports still load")
     var system = browser
     system.workers = system.others
     precondition(system.initialTab == 2)

@@ -360,6 +360,31 @@ static void test_backfill(void) {
   puts("PASS oversized hints, stable pressure gates, bounded backfill and head reservation");
 }
 
+static void test_coverage(void) {
+  char *reader[] = {"git", "-C", "/tmp", "--no-pager", "log", "--all"};
+  char *transfer[] = {"git", "-c", "x=y", "fetch", "--no-tags"};
+  char *hook[] = {"git", "commit"};
+  char *alias[] = {"git", "custom"};
+  char *writer[] = {"git", "log", "--output=report"};
+  assert(git_mode(COUNT(reader), reader) == GIT_READER);
+  assert(git_mode(COUNT(transfer), transfer) == GIT_BEFORE_EXEC);
+  assert(git_mode(COUNT(hook), hook) == GIT_SKIP && git_mode(COUNT(alias), alias) == GIT_SKIP);
+  assert(git_mode(COUNT(writer), writer) == GIT_BEFORE_EXEC);
+  char *run[] = {"bun", "test", "--isolate"};
+  char *watch[] = {"bun", "test", "--watch"};
+  assert(test_command("bun.native", COUNT(run), run));
+  assert(!test_command("bun", COUNT(watch), watch) && !test_command("agent", COUNT(run), run));
+  Meter m = {.cpu = .98, .system = .35};
+  Shares s = split_cpu(m, .33, .18);
+  assert(fabs(s.unknown - .12) < 1e-6 && s.jobs == .33 && s.system == .35 && s.other == .18);
+  s = split_cpu(m, .95, .30);
+  assert(s.unknown == 0 && fabs(s.jobs + s.other + s.system - .98) < 1e-6);
+  assert(fabs(s.jobs / s.other - .95 / .30) < 1e-6);
+  s = split_cpu(m, 0, 0);
+  assert(s.jobs == 0 && s.other == 0 && fabs(s.unknown - .63) < 1e-6);
+  puts("PASS Git admission modes, detached tests and bounded user/system CPU attribution");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -423,6 +448,7 @@ int main(void) {
   s.held = true;
   finish(&s);
   assert(pattern(42)->runs == 3);
+  test_coverage();
   test_protection();
   test_exit_after_snapshot();
   test_compression();

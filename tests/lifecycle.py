@@ -83,9 +83,24 @@ def held(w, pid):
     assert 'Account-wide' in query('why')
 
 
+def started_fixture(sampler):
+    # Wait for the worker to reach main before moving its executable.
+    # A hold during exec can otherwise race Gatekeeper's path check.
+    sampler.send_signal(signal.SIGSTOP)
+    try:
+        until(lambda: ps(sampler.pid).startswith('T'))
+        wrapper, pid = launch()
+        assert (state / 'out').read_text().splitlines() == [str(pid)]
+    finally:
+        sampler.send_signal(signal.SIGCONT)
+    held(wrapper, pid)
+    return wrapper, pid
+
+
 def complete(w, pid):
     (state / 'finish').touch()
-    assert w.wait(timeout=4) == 23
+    result = w.wait(timeout=4)
+    assert result == 23, (result, pid, (state / 'out').read_text(), (state / 'err').read_text())
     assert (state / 'out').read_text().splitlines() == [str(pid), 'clean output']
     assert not ps(pid)
 
@@ -132,8 +147,7 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-lifecycle-') as directory:
             if action != 'rename':
                 write('meter', stress)
                 until(lambda: 'Admission waiting' in report.read_text())
-                w, pid = launch()
-                held(w, pid)
+                w, pid = started_fixture(d)
             if action == 'rename':
                 binary.rename(state / 'moved')
             elif action == 'unlink':
@@ -147,8 +161,7 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-lifecycle-') as directory:
         print('PASS renamed, unlinked and atomically replaced workers actually resume')
         write('meter', stress)
         until(lambda: 'Admission waiting' in report.read_text())
-        w, pid = launch()
-        held(w, pid)
+        w, pid = started_fixture(d)
         d.kill()
         d.wait(timeout=3)
         assert 'unavailable' in query('status', code=3)

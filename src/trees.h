@@ -32,10 +32,9 @@ static double cold_pages(double *since, double dt, double work, double footprint
 
 /* Per-process deltas keep the work of a departing helper from cancelling
    the CPU time of its siblings, and prevent PID reuse from creating spikes. */
-static bool measure_process(pid_t pid, double *cpu, double *mem, double *cold) {
-  struct rusage_info_v2 r = {0};
-  if ((unsigned)pid >= COUNT(usage) ||
-      proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) || !r.ri_proc_start_abstime)
+static bool measure_process(pid_t pid, struct rusage_info_v2 r, double *cpu, double *mem,
+                            double *cold) {
+  if ((unsigned)pid >= COUNT(usage) || !r.ri_proc_start_abstime)
     return false;
   UsageSample *s = usage + pid;
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
@@ -120,7 +119,9 @@ static void collect_browsers(void) {
     if (!treeOf[pid])
       continue;
     double cpu, mem, cold;
-    if (!measure_process(pid, &cpu, &mem, &cold))
+    struct rusage_info_v2 r = {0};
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) ||
+        !measure_process(pid, r, &cpu, &mem, &cold))
       continue;
     browserCold += cold;
     BrowserTree *tree = browsers + treeOf[pid] - 1;

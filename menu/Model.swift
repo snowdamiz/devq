@@ -59,6 +59,8 @@ struct Snapshot {
   var cpu = 0.0, load = 0.0, swap = 0.0, swapUsed = 0.0, lag = 0.0, budget = 0.0
   var pressure = 0, learned = 0, cores = 0
   var ram = 0.0, jobCPU = 0.0, charged = 0.0
+  var systemCPU: Double?
+  var otherCPU = 0.0
   var gate = "offline", thermal = "unknown", protection = "none"
   var gateTitle: String {
     switch protection {
@@ -81,7 +83,14 @@ struct Snapshot {
   }
   var others: [Worker] { workers.filter { $0.kind == "other" } }
   var jobPercent: Int { Int(min(cpu, max(0, jobCPU)).rounded()) }
-  var otherPercent: Int { Int(cpu.rounded()) - jobPercent }
+  var systemPercent: Int {
+    min(Int(cpu.rounded()) - jobPercent, Int((systemCPU ?? 0).rounded()))
+  }
+  var otherPercent: Int {
+    let remaining = Int(cpu.rounded()) - jobPercent - systemPercent
+    return systemCPU == nil ? remaining : min(remaining, Int(otherCPU.rounded()))
+  }
+  var unassignedPercent: Int { Int(cpu.rounded()) - jobPercent - systemPercent - otherPercent }
   var initialTab: Int { !waiting.isEmpty ? 1 : jobs.isEmpty && !others.isEmpty ? 2 : 0 }
 
   init(_ text: String = "") {
@@ -121,6 +130,13 @@ struct Snapshot {
       jobCPU = value(4, i + 1)
     } else if cores > 0 {
       jobCPU = jobs.reduce(0) { $0 + $1.cores } * 100 / Double(cores)
+    }
+    if let i = counts.firstIndex(of: "System"), i + 1 < counts.count,
+      let j = counts.firstIndex(of: "Other"), j + 1 < counts.count,
+      counts.contains("Unassigned"), (0...100).contains(value(4, i + 1)),
+      (0...100).contains(value(4, j + 1)) {
+      systemCPU = value(4, i + 1)
+      otherCPU = value(4, j + 1)
     }
     if let i = counts.firstIndex(of: "Charged"), i + 1 < counts.count {
       charged = value(4, i + 1)

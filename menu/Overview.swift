@@ -290,6 +290,14 @@ struct Stat: View {
 }
 
 struct Activity: View {
+  private func share(_ title: String, _ percent: Int, _ color: Color) -> some View {
+    HStack(spacing: 4) {
+      Circle().fill(color).frame(width: 6, height: 6)
+      Text("\(title) \(percent)%").font(.system(size: 11, weight: .medium))
+        .monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.84)
+    }
+  }
+
   @ObservedObject var model: Dashboard
   var snap: Snapshot { model.current }
   var body: some View {
@@ -318,22 +326,21 @@ struct Activity: View {
       } else {
         Trace(points: model.samples, minutes: model.window).frame(height: 94)
       }
-      HStack(spacing: 8) {
-        Circle().fill(iris).frame(width: 7, height: 7)
-        Text("Jobs \(snap.jobPercent)%")
-        GeometryReader { proxy in
-          ZStack(alignment: .leading) {
-            Capsule().fill(.primary.opacity(0.08))
-            Capsule().fill(sky).frame(width: proxy.size.width * snap.cpu / 100)
-            Capsule().fill(iris).frame(width: proxy.size.width * Double(snap.jobPercent) / 100)
-          }
-        }.frame(height: 5)
-        Circle().fill(sky).frame(width: 7, height: 7)
-        Text("Other \(snap.otherPercent)%")
+      HStack(spacing: 0) {
+        share("Jobs", snap.jobPercent, iris)
+        Spacer(minLength: 4)
+        share("Other", snap.otherPercent, sky)
+        if snap.systemCPU != nil {
+          Spacer(minLength: 4)
+          share("System", snap.systemPercent, mint)
+          Spacer(minLength: 4)
+          share("Unassigned", snap.unassignedPercent, peach)
+        }
       }
-      .monospacedDigit().font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
       .padding(.top, 6)
-      .help("Estimated shares of total Mac CPU. Other includes apps, system services and unassigned work.")
+      .help(snap.systemCPU == nil
+        ? "Estimated shares of total CPU. Other includes system and unassigned work."
+        : "Jobs and Other show user time across this account. System is kernel time. Unassigned includes other accounts and missed samples. Process rows include system calls.")
       HStack(spacing: 13) {
         Stat(
           symbol: "memorychip", color: iris, label: "Job budget", value: snap.budget, unit: "GiB"

@@ -1,6 +1,6 @@
 # DevQ user guide
 
-DevQ keeps a per-user queue for background work on a Mac. It watches new processes across projects. It can also show live CPU history, memory headroom, paging, scheduling delay and individual workers in a native macOS menu bar popover.
+DevQ keeps a per-user queue for background work on a Mac. It watches new processes across projects. It can also show live CPU history, memory headroom, paging, scheduling delay and individual workers in a native macOS menu bar panel.
 
 ## Install on a new Mac
 
@@ -33,7 +33,13 @@ Use the short command `devq` if `~/.local/bin` is already on your PATH. The sour
 
 **Keep DevQ in view** by dragging the grip or title away from the menu bar. The panel floats above other windows and stays live. Drag the same area to move it. Close it with **×** and click **Q** to open it back in the menu bar.
 
-Choose the Q in the menu bar. Its number is the count of waiting workers. The menu follows the system appearance. It reads the local controller every two seconds. The graph shows the last 5, 15 or 60 minutes and leaves gaps during sleep. **Mac CPU** measures the whole machine. **Jobs** includes managed work and observed workers, sorted by CPU use. **Waiting** shows each hold's reason, position and duration. **Other** lists up to eight other busy processes in this account. Its CPU estimate includes system services, other accounts and activity between samples. The split is approximate because the Mac and process meters use different averaging windows. Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load, thermal state and the number of learned patterns.
+Choose the Q in the menu bar. Its number is the count of waiting workers. The menu follows the system appearance. It reads the local controller every two seconds. The graph shows the last 5, 15 or 60 minutes and leaves gaps during sleep. **Mac CPU** measures the whole machine.
+
+- **Jobs** and **Other** show user-mode CPU for tracked work and the rest of your account. The Other tab lists the eight busiest processes above the display threshold.
+- **System** measures time in the kernel, including system calls made by your jobs. **Unassigned** covers other accounts, short-lived work and missing samples. The split is estimated over a four-second smoothing window.
+- **Waiting** shows each hold’s reason, position and duration. Individual process rows include kernel time, so they can exceed the user-mode share above the chart.
+
+Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load, thermal state and the number of learned patterns.
 
 **Tune the queue** by clicking the mode button at bottom right. Choose **Manual** to edit thresholds, then **Apply**. Pace sets the point where DevQ starts spacing out new jobs. Hold sets the upper threshold. Load matters under CPU contention. Swap I/O is measured in MiB per second. Increasing the memory reserve leaves more room for other apps. Lowering the wake delay threshold makes the controller more sensitive to scheduling stalls.
 
@@ -89,6 +95,12 @@ An idle parent can be waiting for a child in the queue. Counting its compressed 
 DevQ rechecks the Mac between queued starts. With spare CPU it can resume a worker on each scan. At 95% CPU or above it spaces queued starts at least 1.5 seconds apart.
 
 When a job fits only because of this estimate, DevQ starts one job at a time and measures the result before starting another. It waits at least 1.5 seconds between these starts, or four seconds under a memory warning or at fair temperature. It requires spare CPU, adequate cache, low swap traffic and responsive scheduling. At fair temperature it also requires CPU below 65%, swap traffic below half the low threshold and enough cache for the job and the entire reserve. Under a memory warning, the full forecast must leave at least half the configured cache reserve available. DevQ still reduces the budget for a cache shortfall and restores the full charge when activity or pressure rises. A **Memory limit** badge means the first job still cannot fit.
+
+## Background tests and Git
+
+Keep the wrapper running until the worker exits. When starting separate test sessions, put the wrapper inside each session. If a launcher exits first, DevQ can still recognize a new headless Bun test session. It leaves watch mode, interactive terminals and unrelated orphan processes alone.
+
+For expensive Git operations, use `devq run -- git fetch` or `devq run -- git log --all`. The wrapper waits in the shared queue before Git starts. A cancelled request starts nothing. A running transfer, maintenance task or nested helper is measured without suspending it mid-operation. A heavy headless read such as a standalone history search can also join the queue automatically. Normal status checks, commits and pushes remain outside this mechanism.
 
 ## Protections and limits
 

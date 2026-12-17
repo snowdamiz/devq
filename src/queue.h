@@ -107,13 +107,24 @@ static bool recover(void) {
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
   return !dry && !j->guarded && !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
          !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_CONTROLT | PROC_FLAG_INEXIT)) &&
-         b->pbi_ppid == (unsigned)j->ppid && j->ppid > 1;
+         b->pbi_ppid == (unsigned)j->ppid &&
+         (j->ppid > 1 || (j->detachedTest && j->ppid == 1 && (b->pbi_flags & PROC_FLAG_SLEADER)));
 }
 static bool can_park(Job *j) {
   struct proc_bsdinfo b;
   if (!j->eligible || j->priorityOnly || j->active || j->observing || !j->material ||
       j->wasParent || j->child || !valid_target(j, &b) || connected(j->pid))
     return false;
+  /* Recheck mode immediately before a stop. The same image can exec
+     again with interactive arguments without changing its PID or birth. */
+  if (j->gitReader || j->detachedTest) {
+    Job current = *j;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
+        current.key != j->key || current.detachedTest != j->detachedTest ||
+        current.gitReader != j->gitReader)
+      return false;
+  }
   int children[16];
   return proc_listchildpids(j->pid, children, sizeof(children)) == 0;
 }
@@ -171,12 +182,18 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   bool app = HAS(path, ".app/Contents/MacOS/") || HAS(path, ".app/Contents/Frameworks/");
   if (old && (old->birth != birthof(b) || old->image != tag(path, strlen(path))))
     old = NULL;
+  bool orphan = b->pbi_ppid == 1;
+  bool session = (b->pbi_flags & PROC_FLAG_SLEADER) != 0;
   if (old) {
     *j = *old;
     old->seen = true;
     bool cancel =
         (p->kp_proc.p_siglist & (sigmask(SIGTERM) | sigmask(SIGINT) | sigmask(SIGHUP) |
                                   sigmask(SIGQUIT))) != 0;
+    /* A batch launcher can exit between discovery and the first sample.
+       Only the same identified, independent test session can keep its ticket. */
+    if (orphan && session && j->detachedTest)
+      j->ppid = 1;
     if (j->held && (j->pending || j->ppid != (pid_t)b->pbi_ppid || b->pbi_status != SSTOP ||
                     cancel)) {
       if (!release(j))
@@ -195,9 +212,9 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->ppid = b->pbi_ppid;
   } else {
     if (app || HAS(path, "/claude/versions/") || HAS(path, "/desktop-resources/") ||
-        b->pbi_status == SSTOP || b->pbi_ppid <= 1)
+        b->pbi_status == SSTOP || !b->pbi_ppid || (orphan && (!session || !test_image(name))))
       return false;
-    enum Scope s = scope(pid);
+    enum Scope s = orphan ? BATCH : scope(pid);
 #ifdef LAB
     if (p->kp_eproc.e_ppid == getppid())
       s = BATCH;
@@ -211,8 +228,14 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (strpbrk(name, "\n\t\r\033"))
       return false;
     strlcpy(j->exe, name, sizeof(j->exe));
-    if (!identify(j, path, false))
+    if (!identify(j, path, false) || (orphan && !j->detachedTest))
       return false;
+    if (EQ(name, "git")) {
+      struct kinfo_proc *parent = lookup(j->ppid);
+      /* Wrapped Git has already waited before exec. Never park it twice. */
+      j->guarded = !j->gitReader || inside_git(j->ppid) || !parent ||
+                   IS(parent->kp_proc.p_comm, "devqd", "devqd-lab");
+    }
     predict(j);
     j->priorityOnly = s != BATCH;
     j->observing = !(j->learned || j->seeded);
@@ -227,7 +250,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   }
   if (!old) {
     j->learnable = fresh_worker(r.ri_proc_start_abstime, mach_absolute_time());
-    j->guarded = !j->learnable;
+    j->guarded |= !j->learnable;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
   }
@@ -277,7 +300,8 @@ static void collect(void) {
     Job *old = find(prev, np, pid);
     if (nj + reserved >= MAXJ && (!old || !old->held))
       continue;
-    if (!old && (p->kp_eproc.e_ppid <= 1 || protected_name(p->kp_proc.p_comm)))
+    if (!old && (protected_name(p->kp_proc.p_comm) ||
+                 (p->kp_eproc.e_ppid <= 1 && !test_image(p->kp_proc.p_comm))))
       continue;
     if (p->kp_proc.p_flag & (P_TRACED | P_CONTROLT))
       continue;
@@ -529,8 +553,9 @@ static void schedule(Meter m) {
   int candidates = 0, nextLaunch = 0;
   for (int i = 0; i < nLaunches; i++) {
     Job *j = launches + i;
-    j->estimateMem = nBrowsers ? browserMem / nBrowsers : ramMiB / 64;
-    j->estimateCPU = nBrowsers ? browserCPU / nBrowsers : .5;
+    bool browser = !j->gitLaunch && nBrowsers;
+    j->estimateMem = browser ? browserMem / nBrowsers : ramMiB / 64;
+    j->estimateCPU = browser ? browserCPU / nBrowsers : .5;
     line[candidates++] = j;
   }
   for (int i = 0; i < nj; i++) {

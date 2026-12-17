@@ -6,7 +6,9 @@
 
 static const struct sockaddr_un endpoint = {
     .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX, .sun_path = "browser.sock"};
-static int listener = -1;
+static const struct sockaddr_un gitEndpoint = {
+    .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX, .sun_path = "git.sock"};
+static int listener = -1, gitListener = -1;
 static Job launches[SOMAXCONN];
 static int nLaunches;
 static double lastLaunch = -1e8;
@@ -19,21 +21,19 @@ static int by_ticket(const void *a, const void *b) {
   return (x->ticket > y->ticket) - (x->ticket < y->ticket);
 }
 
-static bool listen_for_launches(void) {
+static int launch_socket(const struct sockaddr_un *address) {
   struct stat st;
-  if (!lstat(endpoint.sun_path, &st) &&
-      (!S_ISSOCK(st.st_mode) || st.st_uid != getuid() || unlink(endpoint.sun_path)))
-    return false;
-  listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listener < 0)
-    return false;
-  if (!fcntl(listener, F_SETFL, O_NONBLOCK) &&
-      !bind(listener, (const struct sockaddr *)&endpoint, sizeof(endpoint)) &&
-      !listen(listener, SOMAXCONN))
-    return true;
-  close(listener);
-  listener = -1;
-  return false;
+  if (!lstat(address->sun_path, &st) &&
+      (!S_ISSOCK(st.st_mode) || st.st_uid != getuid() || unlink(address->sun_path)))
+    return -1;
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  if (!fcntl(fd, F_SETFL, O_NONBLOCK) &&
+      !bind(fd, (const struct sockaddr *)address, sizeof(*address)) && !listen(fd, SOMAXCONN))
+    return fd;
+  close(fd);
+  return -1;
 }
 
 static bool still_waiting(Job *j) {
@@ -55,13 +55,19 @@ static void accept_launches(void) {
       close(j->stream);
   }
   nLaunches = keep;
-  if (listener < 0)
-    return;
-  /* Bound work per scan and keep file descriptors available for recovery. */
-  for (int i = 0; i < 16 && nLaunches < SOMAXCONN && nLaunches + nj < MAXJ; i++) {
-    int fd = accept(listener, NULL, NULL);
-    if (fd < 0)
-      break;
+  /* Merge the two streams by arrival within this scan. Preserve acceptance
+     order on each socket, and every previously issued ticket. */
+  int first = keep;
+  for (int i = 0; i < 32 && nLaunches < SOMAXCONN && nLaunches + nj < MAXJ; i++) {
+    bool git = i >= 16;
+    int source = git ? gitListener : listener;
+    int fd = source >= 0 ? accept(source, NULL, NULL) : -1;
+    if (fd < 0) {
+      if (git)
+        break;
+      i = 15;
+      continue;
+    }
     pid_t pid;
     socklen_t len = sizeof(pid);
     struct proc_bsdinfo b;
@@ -70,9 +76,16 @@ static void accept_launches(void) {
       close(fd);
       continue;
     }
-    launches[nLaunches++] = (Job){.pid = pid, .birth = birthof(&b), .launch = true,
-                                  .stream = fd, .queued = now,
-                                  .exe = "Browser launch"};
+    Job request = {.pid = pid, .birth = birthof(&b), .launch = true,
+                   .stream = fd, .queued = now, .gitLaunch = git};
+    strlcpy(request.exe, git ? "Git launch" : "Browser launch", sizeof(request.exe));
+    int pos = nLaunches++;
+    while (git && pos > first && !launches[pos - 1].gitLaunch &&
+           launches[pos - 1].birth > request.birth) {
+      launches[pos] = launches[pos - 1];
+      pos--;
+    }
+    launches[pos] = request;
   }
 }
 
@@ -90,32 +103,50 @@ static bool notify_launch(Job *j) {
   return sent;
 }
 
-static int await_browser(const char *state) {
+static int await_launch(const char *state, bool git) {
   pid_t parent = getppid();
+  const struct sockaddr_un *address = git ? &gitEndpoint : &endpoint;
+  const char *label = git ? "Git" : "Browser";
+  int cwd = open(".", O_RDONLY | O_DIRECTORY);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   struct timeval timeout = {.tv_sec = 7};
-  if (fd < 0 || chdir(state) ||
-      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-      connect(fd, (const struct sockaddr *)&endpoint, sizeof(endpoint))) {
-    perror("[DevQ] Cannot request browser admission. Check devq status");
+  bool connected = cwd >= 0 && fd >= 0 && !chdir(state) &&
+                   !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+                   !connect(fd, (const struct sockaddr *)address, sizeof(*address));
+  int error = errno;
+  if (cwd >= 0) {
+    if (fchdir(cwd))
+      return 3;
+    close(cwd);
+  }
+  if (!connected) {
+    if (fd >= 0)
+      close(fd);
+    /* Preserve run's normal offline behavior. Never start after a lost
+       connection once a request was submitted. */
+    if (git && (error == ENOENT || error == ECONNREFUSED))
+      return 0;
+    fprintf(stderr, "[DevQ] Cannot request %s admission. Check devq status.\n", label);
     return 3;
   }
   unsigned char reason;
   double next = 0;
   while (recv(fd, &reason, 1, 0) == 1 && reason < REASONS) {
     if (getppid() != parent)
-      return 3;
+      break;
     if (reason == READY) {
+      close(fd);
       if (next)
-        fprintf(stderr, "[DevQ] Browser launch admitted.\n");
+        fprintf(stderr, "[DevQ] %s launch admitted.\n", label);
       return 0;
     }
     if (mono() >= next) {
-      fprintf(stderr, "[DevQ] Browser launch waiting (%s). Keep this command. Check devq why %d.\n",
-              reasons[reason], getpid());
+      fprintf(stderr, "[DevQ] %s launch waiting (%s). Keep this command. Check devq why %d.\n",
+              label, reasons[reason], getpid());
       next = mono() + 20;
     }
   }
-  fprintf(stderr, "[DevQ] Browser admission interrupted. Check devq status.\n");
+  close(fd);
+  fprintf(stderr, "[DevQ] %s admission interrupted. Check devq status.\n", label);
   return 3;
 }

@@ -11,27 +11,66 @@ static const char *label(Job *j) {
     return "priority";
   return "running";
 }
-/* Only sample the rest of this user's processes at the status refresh rate.
-   Their display rows are never jobs, reservations, predictions or log entries. */
-static void other_activity(FILE *out) {
-  typedef struct {
-    pid_t pid;
-    double cpu, mem;
-  } Other;
-  Other top[8] = {0};
+/* Split process user time from kernel time. The scheduler still uses full
+   process CPU (including system calls) for cost and admission. */
+typedef struct {
+  double jobs, other, system, unknown;
+} Shares;
+
+static Shares split_cpu(Meter m, double jobs, double other) {
+  double system = fmin(m.cpu, fmax(0, m.system));
+  double user = m.cpu - system;
+  double scale = jobs + other > user ? user / (jobs + other) : 1;
+  return (Shares){jobs * scale, other * scale, system, fmax(0, user - jobs - other)};
+}
+
+typedef struct {
+  pid_t pid;
+  double cpu, mem;
+} Other;
+
+typedef struct {
+  uint64_t birth, user, stamp;
+} DisplaySample;
+static DisplaySample displayed[COUNT(pidmap)];
+
+/* Use the same reporting interval for tracked jobs and all other measurable
+   processes, including those below the eight visible rows. Unobserved work
+   (other accounts, exited processes, first samples) stays unassigned. */
+static Shares activity(Meter m, Other top[8]) {
+  static double last, jobsAvg, otherAvg;
+  static uint64_t previous;
+  uint64_t current = mach_absolute_time();
+  double dt = now - last, jobTime = 0, otherTime = 0;
+  bool valid = last && dt > 0 && dt < 15;
   for (unsigned i = 0; i < count; i++) {
     pid_t pid = procs[i].kp_proc.p_pid;
-    if (pid <= 1 || (unsigned)pid >= COUNT(treeOf) || treeOf[pid] ||
-        procs[i].kp_proc.p_stat == SZOMB || find(jobs, nj, pid))
+    if (pid <= 1 || (unsigned)pid >= COUNT(displayed) || procs[i].kp_proc.p_stat == SZOMB)
       continue;
 #ifdef LAB
     if (!in_lab(pid))
       continue;
 #endif
-    Other entry = {.pid = pid};
-    if (!measure_process(pid, &entry.cpu, &entry.mem, NULL) || entry.cpu < .1)
+    struct rusage_info_v2 r = {0};
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) || !r.ri_proc_start_abstime)
       continue;
-    for (unsigned k = 0; k < COUNT(top); k++) {
+    DisplaySample *before = displayed + pid;
+    uint64_t elapsed = 0;
+    if (before->stamp == previous && before->birth == r.ri_proc_start_abstime &&
+        before->user <= r.ri_user_time)
+      elapsed = r.ri_user_time - before->user;
+    else if (r.ri_proc_start_abstime >= previous)
+      elapsed = r.ri_user_time;
+    *before = (DisplaySample){r.ri_proc_start_abstime, r.ri_user_time, current};
+    if (treeOf[pid] || find(jobs, nj, pid)) {
+      jobTime += elapsed * tickSeconds;
+      continue;
+    }
+    otherTime += elapsed * tickSeconds;
+    Other entry = {.pid = pid};
+    if (!measure_process(pid, r, &entry.cpu, &entry.mem, NULL) || entry.cpu < .1)
+      continue;
+    for (unsigned k = 0; k < 8; k++) {
       if (entry.cpu > top[k].cpu) {
         Other swap = top[k];
         top[k] = entry;
@@ -39,7 +78,20 @@ static void other_activity(FILE *out) {
       }
     }
   }
-  for (unsigned k = 0; k < COUNT(top) && top[k].pid; k++) {
+  previous = current;
+  last = now;
+  if (valid) {
+    double a = 1 - exp(-dt / 4);
+    jobsAvg += a * (jobTime / (dt * cores) - jobsAvg);
+    otherAvg += a * (otherTime / (dt * cores) - otherAvg);
+  } else {
+    jobsAvg = otherAvg = 0;
+  }
+  return split_cpu(m, jobsAvg, otherAvg);
+}
+
+static void other_activity(FILE *out, const Other top[8]) {
+  for (unsigned k = 0; k < 8 && top[k].pid; k++) {
     char name[128] = {0};
     if (proc_name(top[k].pid, name, sizeof(name)) <= 0 || strpbrk(name, "\n\t\r\033"))
       continue;
@@ -81,14 +133,13 @@ static void status(FILE *out, Meter m) {
     else
       active++;
   }
-  double jobCPU = browserCPU, charged = browserMem;
+  double charged = browserMem;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (!j->held)
-      jobCPU += j->cpu;
     charged += j->active && j->material ? reserve(j) : j->mem;
   }
-  double jobShare = fmin(m.cpu, jobCPU / cores);
+  Other top[8] = {0};
+  Shares share = activity(m, top);
   if (dry) {
     fputs("Preview", out);
   } else {
@@ -125,9 +176,11 @@ static void status(FILE *out, Meter m) {
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints);
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
-          "hints %d   Jobs %.1f%%   Other %.1f%%   Charged %.1f GiB   Compression estimate %.1f GiB\n",
+          "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"
+          "   Charged %.1f GiB   Compression estimate %.1f GiB\n",
           watch, light, guard + nBrowsers, nPatterns, learnedRuns, nHints,
-          100 * jobShare, 100 * (m.cpu - jobShare), (charged - coldCredit) / 1024, coldCredit / 1024);
+          100 * share.jobs, 100 * share.other, 100 * share.system, 100 * share.unknown,
+          (charged - coldCredit) / 1024, coldCredit / 1024);
   fprintf(out, "  PID  State       CPU cores    MiB  Prediction        Executable\n");
   for (int i = 0; i < nBrowsers; i++) {
     BrowserTree *b = browsers + i;
@@ -149,7 +202,7 @@ static void status(FILE *out, Meter m) {
             j->pid, j->mem, prediction(j),
             j->estimateMem, j->exe, j->position, now - j->queued, reasons[j->delay]);
   }
-  other_activity(out);
+  other_activity(out, top);
 }
 /* Aggregate only. One bounded log plus its previous segment. No command text. */
 static void record_metrics(Meter m) {

@@ -73,7 +73,9 @@ int main(int argc, char **argv) {
   }
   if (!dry)
     record_policy();
-  if (!dry && !listen_for_launches())
+  if (!dry && (gitListener = launch_socket(&gitEndpoint)) < 0)
+    fprintf(stderr, "DevQ Git admission unavailable. Check git.sock.\n");
+  if (!dry && (listener = launch_socket(&endpoint)) < 0)
     fprintf(stderr, "DevQ browser admission unavailable. Check browser.sock.\n");
   signal(SIGINT, onexit);
   signal(SIGTERM, onexit);
@@ -148,6 +150,10 @@ int main(int argc, char **argv) {
   if (!dry) {
     save_learning();
     journal();
+    if (gitListener >= 0) {
+      close(gitListener);
+      unlink(gitEndpoint.sun_path);
+    }
     if (listener >= 0) {
       close(listener);
       unlink(endpoint.sun_path);

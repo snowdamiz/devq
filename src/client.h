@@ -330,7 +330,7 @@ static int client_main(const char *state, int argc, char **argv) {
     return 2;
   if (EQ(argv[0], "wait")) {
     if (argc == 2 && EQ(argv[1], "browser"))
-      return await_browser(state);
+      return await_launch(state, false);
     if (argc == 2 && IS(argv[1], "--help", "-h")) {
       puts("devq wait browser\nWait for one launch. Start the browser only on exit 0.");
       return 0;
@@ -357,8 +357,16 @@ static int client_main(const char *state, int argc, char **argv) {
     if (argc > 1 && argv[1][0] == '-' && !EQ(argv[1], "--"))
       goto usage;
     int offset = argc > 1 && EQ(argv[1], "--") ? 2 : 1;
-    if (argc > offset)
-      return run_command(path, argv + offset);
+    if (argc > offset) {
+      char **cmd = argv + offset;
+      if (EQ(base(cmd[0]), "git") && git_mode(argc - offset, cmd) != GIT_SKIP &&
+          !interactive_args(argc - offset, cmd) && !snapshot() && !inside_git(getppid())) {
+        int result = await_launch(state, true);
+        if (result)
+          return result;
+      }
+      return run_command(path, cmd);
+    }
   }
   if (EQ(argv[0], "why")) {
     bool json = false;
