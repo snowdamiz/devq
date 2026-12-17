@@ -211,7 +211,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (strpbrk(name, "\n\t\r\033"))
       return false;
     strlcpy(j->exe, name, sizeof(j->exe));
-    if (!identify(j, path))
+    if (!identify(j, path, false))
       return false;
     predict(j);
     j->priorityOnly = s != BATCH;
@@ -252,6 +252,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   return true;
 }
 static void collect(void) {
+  collect_browsers();
   np = nj;
   memcpy(prev, jobs, nj * sizeof(Job));
   nj = 0;
@@ -264,18 +265,11 @@ static void collect(void) {
     if (pid <= 1 || pid == getpid() || p->kp_proc.p_stat == SZOMB)
       continue;
 #ifdef LAB
-    /* Tests may launch a command through a wrapper and nested shell.
-       Keep discovery inside the test harness's tree and sandbox. */
-    pid_t ancestor = p->kp_eproc.e_ppid;
-    for (int depth = 0; ancestor > 1 && ancestor != getppid() && depth < 8; depth++) {
-      struct kinfo_proc *parent = lookup(ancestor);
-      if (!parent)
-        break;
-      ancestor = parent->kp_eproc.e_ppid;
-    }
-    if (ancestor != getppid())
+    if (!in_lab(pid))
       continue;
 #endif
+    if ((unsigned)pid < COUNT(treeOf) && treeOf[pid])
+      continue;
     Job *old = find(prev, np, pid);
     if (nj + reserved >= MAXJ && (!old || !old->held))
       continue;
@@ -372,8 +366,8 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
 }
 static void schedule(Meter m) {
   bool blocked = false, dirty = false;
-  double used = 0, cpu = 0;
-  int n = 0;
+  double used = browserMem, cpu = browserCPU;
+  int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (j->observing || !j->material) {

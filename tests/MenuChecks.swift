@@ -16,9 +16,29 @@ import Foundation
     let s = Snapshot(input)
     precondition(s.online && s.cores == 8 && s.ram == 16 && s.cpu == 93.7 && s.swap == 0.2)
     precondition(s.budget == 9.9 && s.learned == 8 && s.lag == 2.8 && s.pressure == 1)
-    precondition(s.running.count == 1 && s.others.count == 1 && s.waiting.count == 1)
+    precondition(s.running.count == 1 && s.observed.count == 1 && s.waiting.count == 1)
     precondition(
       s.waiting[0].name == "Example worker" && s.waiting[0].detail.contains("memory budget"))
+    precondition(s.initialTab == 1 && s.jobs.count == 2)
+    let browser = Snapshot("""
+      DevQ 2  [100 1234 123.1]  2026-01-01 12:34:00 UTC   8 CPUs, 16.0 GiB RAM
+      CPU 100.0%   Load 13.00   Swap I/O 0.2 MiB/s   Swap used 1.9 GiB   Wake delay 2.8 ms   VM pressure 1
+      Admission paced   Estimated budget 0.1 GiB   Spacing 3.00s
+      Running 0   Waiting 0   Priority only 0   Queued since start 1   Released 1   Safety releases 0
+      Observing 0   Light 3   Accounted 1   Patterns 8   New observations 3   Optional hints 0   Jobs 71.2%   Other 28.8%   Charged 7.8 GiB
+        PID  State       CPU cores    MiB  Prediction        Executable
+      43313  accounted       5.70   7987  tree         0M  Google Chrome  [7 processes, parent 9876]
+      43789  other           1.13    287  outside      0M  MTLCompilerService
+      """)
+    precondition(browser.running.isEmpty && browser.jobs.count == 1 && browser.initialTab == 0)
+    precondition(browser.jobPercent == 71 && browser.otherPercent == 29 && browser.charged == 7.8)
+    precondition(browser.jobs[0].tree && browser.jobs[0].name == "Google Chrome")
+    precondition(browser.jobs[0].detail == "7 processes · via PID 9876")
+    precondition(browser.others.count == 1 && browser.others[0].id == 43789)
+    var system = browser
+    system.workers = system.others
+    precondition(system.initialTab == 2)
+    print("PASS saturated Mac with zero managed workers shows browser jobs and other CPU users")
     precondition(!Snapshot("offline").online)
     let original = Data("load 22 30\nswap 5 37\ncache 300\nwake 4.5\nsafety 240\nnice 10\n".utf8)
     var fields = Limits(original)!

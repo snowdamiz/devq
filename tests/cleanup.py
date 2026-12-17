@@ -26,6 +26,10 @@ def stop_fixture(process):
                 os.killpg(group, 0)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                # A disappearing group can briefly reject a signal-zero check.
+                # Still require ESRCH before treating teardown as complete.
+                pass
             if time.monotonic() >= deadline:
                 raise AssertionError(f"Fixture group {group} survived teardown")
             time.sleep(.025)

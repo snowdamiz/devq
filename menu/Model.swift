@@ -7,6 +7,7 @@ struct Worker: Identifiable {
   let mib: Int
   let name: String
   let detail: String
+  let tree: Bool
 
   init?(_ line: Substring) {
     let cols = line.split(maxSplits: 6, whereSeparator: { $0 == " " })
@@ -17,13 +18,18 @@ struct Worker: Identifiable {
     kind = String(cols[1])
     cores = cpu
     mib = ram
-    let parts = String(cols[6]).components(separatedBy: "  #")
+    tree = cols[4] == "tree"
+    let parts = String(cols[6]).components(separatedBy: tree ? "  [" : "  #")
     name = parts[0].trimmingCharacters(in: .whitespaces)
-    detail = parts.count > 1 ? "#" + parts[1].replacingOccurrences(of: "  ", with: " · ") : ""
+    if tree && parts.count == 2 {
+      detail = String(parts[1].dropLast()).replacingOccurrences(of: ", parent ", with: " · via PID ")
+    } else {
+      detail = parts.count > 1 ? "#" + parts[1].replacingOccurrences(of: "  ", with: " · ") : ""
+    }
   }
 
   var footprint: String {
-    mib >= 1024 ? String(format: "%.1f GB", Double(mib) / 1024) : "\(mib) MB"
+    mib >= 1024 ? String(format: "%.1f GiB", Double(mib) / 1024) : "\(mib) MiB"
   }
 }
 
@@ -36,12 +42,20 @@ struct Snapshot {
   var online = false
   var cpu = 0.0, load = 0.0, swap = 0.0, swapUsed = 0.0, lag = 0.0, budget = 0.0
   var pressure = 0, learned = 0, cores = 0
-  var ram = 0.0
+  var ram = 0.0, jobCPU = 0.0, charged = 0.0
   var gate = "offline"
   var workers = [Worker]()
   var waiting: [Worker] { workers.filter { $0.kind == "waiting" } }
   var running: [Worker] { workers.filter { ["running", "priority"].contains($0.kind) } }
-  var others: [Worker] { workers.filter { $0.kind == "accounted" }.sorted { $0.cores > $1.cores } }
+  var observed: [Worker] { workers.filter { $0.kind == "accounted" } }
+  var jobs: [Worker] {
+    (running + observed + workers.filter { $0.kind == "observing" && $0.cores >= 0.1 })
+      .sorted { $0.cores == $1.cores ? $0.mib > $1.mib : $0.cores > $1.cores }
+  }
+  var others: [Worker] { workers.filter { $0.kind == "other" } }
+  var jobPercent: Int { Int(min(cpu, max(0, jobCPU)).rounded()) }
+  var otherPercent: Int { Int(cpu.rounded()) - jobPercent }
+  var initialTab: Int { !waiting.isEmpty ? 1 : jobs.isEmpty && !others.isEmpty ? 2 : 0 }
 
   init(_ text: String = "") {
     let lines = text.split(separator: "\n")
@@ -68,6 +82,15 @@ struct Snapshot {
     budget = value(2, 4)
     learned = Int(metrics[4][7]) ?? 0
     workers = lines.dropFirst(6).compactMap(Worker.init)
+    let counts = metrics[4]
+    if let i = counts.firstIndex(of: "Jobs"), i + 1 < counts.count {
+      jobCPU = value(4, i + 1)
+    } else if cores > 0 {
+      jobCPU = jobs.reduce(0) { $0 + $1.cores } * 100 / Double(cores)
+    }
+    if let i = counts.firstIndex(of: "Charged"), i + 1 < counts.count {
+      charged = value(4, i + 1)
+    }
     online = true
   }
 }

@@ -262,7 +262,7 @@ struct Activity: View {
     VStack(spacing: 0) {
       HStack(alignment: .center) {
         VStack(alignment: .leading, spacing: 0) {
-          Text("CPU usage").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+          Text("Mac CPU").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
           HStack(alignment: .firstTextBaseline, spacing: 2) {
             Text(String(format: "%.0f", snap.cpu))
               .font(.system(size: 46, weight: .medium, design: .rounded)).monospacedDigit()
@@ -280,15 +280,31 @@ struct Activity: View {
         RangeSwitch(model: model)
       }
       if model.samples.isEmpty {
-        Text("Waiting for history").foregroundStyle(.secondary).frame(height: 107)
+        Text("Waiting for history").foregroundStyle(.secondary).frame(height: 94)
       } else {
-        Trace(points: model.samples, minutes: model.window).frame(height: 107)
+        Trace(points: model.samples, minutes: model.window).frame(height: 94)
       }
+      HStack(spacing: 8) {
+        Circle().fill(iris).frame(width: 7, height: 7)
+        Text("Jobs \(snap.jobPercent)%")
+        GeometryReader { proxy in
+          ZStack(alignment: .leading) {
+            Capsule().fill(.primary.opacity(0.08))
+            Capsule().fill(sky).frame(width: proxy.size.width * snap.cpu / 100)
+            Capsule().fill(iris).frame(width: proxy.size.width * Double(snap.jobPercent) / 100)
+          }
+        }.frame(height: 5)
+        Circle().fill(sky).frame(width: 7, height: 7)
+        Text("Other \(snap.otherPercent)%")
+      }
+      .monospacedDigit().font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+      .padding(.top, 6)
+      .help("Estimated shares of total Mac CPU. Other includes apps, system services and unassigned work.")
       HStack(spacing: 13) {
         Stat(
           symbol: "memorychip", color: iris, label: "Job budget", value: snap.budget, unit: "GiB"
         )
-        .help("Worker memory budget after reserves. \(Int(snap.ram)) GiB physical RAM.")
+        .help(String(format: "Jobs charged %.1f GiB including browser helpers and reservations. %.0f GiB physical RAM.", snap.charged, snap.ram))
         Divider().frame(height: 28)
         Stat(
           symbol: "arrow.up.arrow.down", color: sky, label: "Swap I/O", value: snap.swap,
@@ -311,12 +327,24 @@ struct WorkerRow: View {
   @State private var hover = false
   var style: (String, Color) {
     if w.kind == "waiting" { return ("pause.fill", peach) }
+    if w.tree { return ("globe", iris) }
+    if w.kind == "other" { return ("cpu", sky) }
     let icons = [
       ("terminal", iris), ("chevron.left.forwardslash.chevron.right", mint), ("shippingbox", peach),
       ("gearshape.2", sky),
     ]
     let code = w.name.utf8.reduce(0) { ($0 * 31 + Int($1)) % 997 }
     return icons[(code + w.name.utf8.count) % icons.count]
+  }
+  var subtitle: String {
+    if !w.detail.isEmpty { return w.detail }
+    let prefix = "PID \(w.id)"
+    switch w.kind {
+    case "priority": return prefix + " · Low priority"
+    case "accounted", "observing": return prefix + " · Observed"
+    case "other": return prefix
+    default: return prefix + " · Managed"
+    }
   }
   var body: some View {
     HStack(spacing: 10) {
@@ -326,11 +354,9 @@ struct WorkerRow: View {
           style.1.opacity(0.115), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
       VStack(alignment: .leading, spacing: 2) {
         Text(w.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-        Text(
-          w.detail.isEmpty
-            ? "PID \(w.id)" + (w.kind == "priority" ? "  ·  Low priority" : "") : w.detail
-        )
-        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        Text(subtitle)
+          .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+          .minimumScaleFactor(0.82)
       }
       Spacer(minLength: 3)
       if w.kind != "waiting" {
@@ -342,7 +368,7 @@ struct WorkerRow: View {
         Text("PID \(w.id)").font(.caption).foregroundStyle(.secondary)
       }
       Text(w.footprint).font(.system(size: 12, weight: .medium)).monospacedDigit().frame(
-        width: 70, alignment: .trailing)
+        width: 61, alignment: .trailing)
     }.frame(height: 43).padding(.horizontal, 6).background(
       .primary.opacity(hover ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 10)
     )
@@ -352,7 +378,7 @@ struct WorkerRow: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(String(w.id), forType: .string)
       }
-    }.help(w.detail.isEmpty ? "\(w.name) · PID \(w.id)" : w.detail)
+    }.help("\(w.name) · PID \(w.id) · \(w.tree ? "Observed browser tree · " : "")\(subtitle)")
   }
 }
 
@@ -360,7 +386,7 @@ struct Workers: View {
   @ObservedObject var model: Dashboard
   var snap: Snapshot { model.current }
   var groups: [[Worker]] {
-    [snap.running.sorted { $0.cores > $1.cores }, snap.waiting, snap.others]
+    [snap.jobs, snap.waiting, snap.others]
   }
   var body: some View {
     VStack(spacing: 6) {
@@ -371,7 +397,7 @@ struct Workers: View {
             model.tab = k
           } label: {
             HStack(spacing: 6) {
-              Text(["Running", "Waiting", "Observed"][k]).font(
+              Text(["Jobs", "Waiting", "Other"][k]).font(
                 .system(size: 12.5, weight: active ? .semibold : .medium))
               Text("\(groups[k].count)").font(
                 .system(size: 10.5, weight: .semibold, design: .rounded)
@@ -391,12 +417,12 @@ struct Workers: View {
         VStack(spacing: 7) {
           Image(systemName: model.tab == 1 ? "checkmark.circle" : "moon.zzz")
             .font(.system(size: 23, weight: .light)).foregroundStyle(.secondary)
-          Text(["No running workers", "Queue is clear", "No other heavy processes"][model.tab])
+          Text(["No active jobs", "Queue is clear", "No other busy apps"][model.tab])
             .font(.system(size: 13, weight: .medium))
           Text(
             [
-              "New jobs will appear here.", "No jobs are waiting for capacity.",
-              "Existing work is left alone.",
+              "See Other for CPU used outside DevQ.", "No jobs are waiting for capacity.",
+              "System services can still use CPU.",
             ][model.tab]
           )
           .font(.caption).foregroundStyle(.secondary)

@@ -142,7 +142,7 @@ static enum Scope scope(pid_t pid) {
       return BATCH;
   return p->kp_eproc.e_ppid > 1 ? INDIRECT : IGNORE;
 }
-static bool identify(Job *j, const char *path) {
+static bool identify(Job *j, const char *path, bool browser) {
   static char buf[1048576];
   char *av[48];
   int n = 0, ac = 0;
@@ -156,13 +156,30 @@ static bool identify(Job *j, const char *path) {
     p++;
   while (p < end && !*p)
     p++;
-  while (p < end && ac < n && ac < (int)COUNT(av)) {
+  bool automated = IS(base(path), "headless_shell", "chrome-headless-shell");
+  bool helper = false;
+  while (p < end && ac < n) {
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q)
       break;
-    av[ac++] = p;
+    if (browser && ac > 0) {
+      if (IS(p, "-headless", "--headless", "--remote-debugging-pipe") ||
+          !strncmp(p, "--headless=", 11))
+        automated = true;
+      if (!strncmp(p, "--type=", 7) || EQ(p, "-contentproc"))
+        helper = true;
+    }
+    if (ac < (int)COUNT(av))
+      av[ac] = p;
+    ac++;
     p = q + 1;
   }
+  if (browser) {
+    memset_s(buf, sizeof(buf), 0, len);
+    return ac > 0 && automated && !helper;
+  }
+  if (ac > (int)COUNT(av))
+    ac = (int)COUNT(av);
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
   if (ok) {
     j->image = tag(path, strlen(path));
@@ -193,3 +210,17 @@ static Job *find(Job *arr, int n, pid_t pid) {
       return &arr[i];
   return NULL;
 }
+
+#ifdef LAB
+static bool in_lab(pid_t pid) {
+  for (int depth = 0; pid > 1 && depth < 9; depth++) {
+    struct kinfo_proc *p = lookup(pid);
+    if (!p)
+      return false;
+    pid = p->kp_eproc.e_ppid;
+    if (pid == getppid())
+      return true;
+  }
+  return false;
+}
+#endif

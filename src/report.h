@@ -11,6 +11,43 @@ static const char *label(Job *j) {
     return "priority";
   return "running";
 }
+/* Only sample the rest of this user's processes at the status refresh rate.
+   Their display rows are never jobs, reservations, predictions or log entries. */
+static void other_activity(FILE *out) {
+  typedef struct {
+    pid_t pid;
+    double cpu, mem;
+  } Other;
+  Other top[8] = {0};
+  for (unsigned i = 0; i < count; i++) {
+    pid_t pid = procs[i].kp_proc.p_pid;
+    if (pid <= 1 || (unsigned)pid >= COUNT(treeOf) || treeOf[pid] ||
+        procs[i].kp_proc.p_stat == SZOMB || find(jobs, nj, pid))
+      continue;
+#ifdef LAB
+    if (!in_lab(pid))
+      continue;
+#endif
+    Other entry = {.pid = pid};
+    if (!measure_process(pid, &entry.cpu, &entry.mem) || entry.cpu < .1)
+      continue;
+    for (unsigned k = 0; k < COUNT(top); k++) {
+      if (entry.cpu > top[k].cpu) {
+        Other swap = top[k];
+        top[k] = entry;
+        entry = swap;
+      }
+    }
+  }
+  for (unsigned k = 0; k < COUNT(top) && top[k].pid; k++) {
+    char name[128] = {0};
+    if (proc_name(top[k].pid, name, sizeof(name)) <= 0 || strpbrk(name, "\n\t\r\033"))
+      continue;
+    fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6dM  %s\n", top[k].pid, "other",
+            top[k].cpu, top[k].mem, "outside", 0, name);
+  }
+}
+
 static void status(FILE *out, Meter m) {
   time_t t = time(NULL);
   char when[64];
@@ -31,6 +68,14 @@ static void status(FILE *out, Meter m) {
     else
       active++;
   }
+  double jobCPU = browserCPU, charged = browserMem;
+  for (int i = 0; i < nj; i++) {
+    Job *j = jobs + i;
+    if (!j->held)
+      jobCPU += j->cpu;
+    charged += j->active && j->material ? reserve(j) : j->mem;
+  }
+  double jobShare = fmin(m.cpu, jobCPU / cores);
   if (dry) {
     fputs("Preview", out);
   } else {
@@ -50,14 +95,21 @@ static void status(FILE *out, Meter m) {
                         : "open",
           m.budget / 1024, m.pace);
   fprintf(out,
-          "Running %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
+          "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu\n",
           active, waiting, bg, queued, released, expired);
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
-          "hints %d\n",
-          watch, light, guard, nPatterns, learnedRuns, nHints);
+          "hints %d   Jobs %.1f%%   Other %.1f%%   Charged %.1f GiB\n",
+          watch, light, guard + nBrowsers, nPatterns, learnedRuns, nHints,
+          100 * jobShare, 100 * (m.cpu - jobShare), charged / 1024);
   fprintf(out, "  PID  State       CPU cores    MiB  Prediction        Executable\n");
+  for (int i = 0; i < nBrowsers; i++) {
+    BrowserTree *b = browsers + i;
+    fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6dM  %s  [%u %s, parent %d]\n",
+            b->pid, "accounted", b->cpu, b->mem, "tree", 0, b->name, b->members,
+            b->members == 1 ? "process" : "processes", b->parent);
+  }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (!dry && !j->material && !j->observing)
@@ -72,6 +124,7 @@ static void status(FILE *out, Meter m) {
       fprintf(out, "  #%d  %.1fs  %s", j->position, now - j->queued, reasons[j->delay]);
     fputc('\n', out);
   }
+  other_activity(out);
 }
 /* Aggregate only. One bounded log plus its previous segment. No command text. */
 static void record_metrics(Meter m) {
@@ -100,7 +153,7 @@ static void record_metrics(Meter m) {
   if (!ready || access("no-history", F_OK) == 0)
     return;
   int active = 0, waiting = 0;
-  double oldest = 0, used = 0, head = 0;
+  double oldest = 0, used = browserMem, head = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (j->held) {

@@ -222,9 +222,9 @@ struct PopoverView: View {
   }
   var overview: some View {
     VStack(spacing: 0) {
-      header.padding(.bottom, 18)
+      header.padding(.bottom, 14)
       if snap.online {
-        Activity(model: model).padding(.bottom, 20)
+        Activity(model: model).padding(.bottom, 16)
         Workers(model: model).frame(height: 165).padding(.bottom, 9)
         Divider().opacity(0.6)
         HStack(spacing: 7) {

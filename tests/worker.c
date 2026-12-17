@@ -28,12 +28,17 @@ int main(int argc, char **argv) {
     if (s < 0)
       return 3;
   }
-  if (argc > 1 && !strcmp(argv[1], "spawn")) {
+  if (argc > 1 && (!strcmp(argv[1], "spawn") || !strcmp(argv[1], "render") ||
+                   !strcmp(argv[1], "busy-render"))) {
     pid_t child = fork();
     if (child < 0)
       return 4;
     if (child == 0) {
-      execl("bin/newtool", "newtool", "memory", NULL);
+      if (!strcmp(argv[1], "spawn"))
+        execl("bin/newtool", "newtool", "memory", NULL);
+      else
+        execl("Example.app/Contents/Frameworks/Renderer", "Renderer",
+              !strcmp(argv[1], "render") ? "memory" : "cpu", "--type=renderer", NULL);
       _exit(2);
     }
     printf("%d\n", child);

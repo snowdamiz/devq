@@ -137,6 +137,7 @@ static void print_config(FILE *f) {
 #include "learning.h"
 #include "meter.h"
 #include "discovery.h"
+#include "trees.h"
 #include "queue.h"
 #include "report.h"
 #include "client.h"

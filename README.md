@@ -15,11 +15,12 @@ sh menu/install.sh
 
 DevQ starts at login. Click **Q** in the menu bar to see what’s running.
 
+- **Jobs** groups automated browsers with their helpers. **Other** shows busy apps and services.
 - **Waiting** shows why a job paused and how long it’s been waiting.
 - Click **Automatic** and choose **Manual** to set your own limits.
 
 <p align="center">
-  <img src="docs/menu.png" width="270" alt="DevQ showing CPU history and three running jobs with sample data">
+  <img src="docs/menu.png" width="270" alt="DevQ showing Mac CPU usage and three jobs with sample data">
   &nbsp;
   <img src="docs/tuning.png" width="270" alt="Manual controls for load, swap, memory reserve and wake delay">
 </p>

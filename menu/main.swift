@@ -31,7 +31,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       button?.appearsDisabled = !s.online
       button?.toolTip =
         s.online
-        ? "DevQ · \(s.running.count) running · \(s.waiting.count) waiting · \(Int(s.cpu.rounded()))% CPU"
+        ? "DevQ · \(s.jobs.count) jobs · \(s.waiting.count) waiting · \(Int(s.cpu.rounded()))% CPU"
         : "DevQ · No live data"
     }
     model.quit = { NSApp.terminate(nil) }
@@ -48,6 +48,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     if args.count == 3 && args[1] == "--capture" {
       model.open = true
       model.refresh(true)
+      model.tab = model.current.initialTab
       pop.contentViewController = nil
       let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor })
       let panel = NSWindow(
@@ -73,7 +74,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     guard let button = item.button else { return }
     model.open = true
     model.refresh(true)
-    if !model.editing { model.tab = model.current.waiting.isEmpty ? 0 : 1 }
+    if !model.editing { model.tab = model.current.initialTab }
     pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     pop.contentViewController?.view.window?.makeKey()
   }

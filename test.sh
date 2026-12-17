@@ -5,6 +5,7 @@ sh build.sh
 /usr/bin/python3 tests/integration.py
 /usr/bin/python3 tests/agent_cli.py
 /usr/bin/python3 tests/lifecycle.py
+/usr/bin/python3 tests/browser.py
 /usr/bin/python3 tests/install.py
 /usr/bin/python3 -I tests/tuning.py
 unset SDKROOT
