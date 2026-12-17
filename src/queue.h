@@ -344,6 +344,8 @@ static void collect(void) {
     }
   if (dirty || journalDirty)
     journal();
+  for (int i = 0; i < nj; i++)
+    jobs[i].waitingChild = false;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     j->child = false;
@@ -356,6 +358,8 @@ static void collect(void) {
     pid_t pp = j->ppid;
     for (int depth = 0; depth < 48 && pp > 1; depth++) {
       Job *parent = find(jobs, nj, pp);
+      if (parent && j->held && !j->pending && j->last == now)
+        parent->waitingChild = true;
       if (parent && parent->material && !parent->priorityOnly) {
         j->child = true;
         break;
@@ -381,6 +385,8 @@ static double reserve(Job *j) {
      Existing work and session-like processes are charged at actual usage. */
   if (j->guarded || j->priorityOnly || j->child)
     return j->mem;
+  if (j->probe && !j->learned && now - j->admitted < 4)
+    return fmax(j->mem, ramMiB / 64);
   if (!j->active || now - j->admitted < 4)
     return fmax(j->mem, j->estimateMem);
   /* Keep a decaying reservation while a previously fast-growing job ramps. */
@@ -419,7 +425,7 @@ static bool stale_reservations(const Job *j, Meter m, double resident, double ex
 }
 /* Estimate the cost of quiet nonresident pages using system-wide savings.
    Keep forecasts and resident pages fully charged. */
-static double coldTotal, coldCredit;
+static double coldTotal, coldCredit, parentCredit;
 static double compression_credit(Meter m, double cold) {
   /* A small cache shortfall already reduces the budget in setlevel.
      Keep that reduction and the pacing instead of counting it twice. */
@@ -438,9 +444,24 @@ static double compression_credit(Meter m, double cold) {
     return 0;
   return fmin(cold, m.uncompressed) * (1 - m.compressed / m.uncompressed);
 }
+static bool recovering(Meter m) {
+  return !m.manual && m.level == 0 && m.pressure == 1 && m.budget > 0 &&
+         m.power.thermal < SERIOUS && !m.power.lidSleep && m.cpu < .65 &&
+         m.cache > cfg.cache && paging_cost(m) < cfg.lowSwap / 2 &&
+         m.lag < cfg.goodLag && m.load < cfg.lowLoad;
+}
+/* Swap usage is system-wide, not proof that any particular page is out.
+   Lend at most half the cache surplus against quiet, nonresident parent
+   pages. Subtract ALL compression savings first to avoid counting twice. */
+static double parent_allowance(Meter m, double parents, double savings) {
+  if (parents <= savings || m.usedSwap <= 0 || !recovering(m))
+    return 0;
+  return fmin(fmin(parents - savings, m.usedSwap),
+              fmin(ramMiB / 16, (m.cache - cfg.cache) / 2));
+}
 static void account_cold(Meter m, double cold) {
   coldTotal = fmax(0, cold);
-  coldCredit = compression_credit(m, coldTotal);
+  coldCredit = compression_credit(m, coldTotal) + parentCredit;
 }
 static double held_cold(const Job *j) {
   return j->held && !j->pending ? j->cold : 0;
@@ -449,7 +470,7 @@ static double held_cold(const Job *j) {
    At the system cap, other sleepers can still use the remaining savings. */
 static double wake_cost(const Job *j, Meter m) {
   double cold = held_cold(j);
-  return cold > 0 ? coldCredit - compression_credit(m, coldTotal - cold) : 0;
+  return cold > 0 ? coldCredit - (compression_credit(m, coldTotal - cold) + parentCredit) : 0;
 }
 static double observation_spacing(Meter m) {
   return (m.pressure == 2 || m.power.thermal == FAIR) ? 4 : OBSERVE;
@@ -493,6 +514,9 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
     m.pace = fmax(m.pace, observation_spacing(m));
   }
   m.pace = worker_spacing(j, m, fits);
+  if (parentCredit > 0 && used + cost <= m.budget && used + cost + parentCredit > m.budget &&
+      !fits)
+    m.pace = fmax(m.pace, OBSERVE / 2);
   j->spacing = m.pace;
   return delay_for(m, used, cost, cpu, demand, empty);
 }
@@ -525,21 +549,34 @@ static bool stalled(Job *head, Meter m) {
     head->blockedSince = now;
   return now - head->blockedSince >= 4;
 }
-/* Probe only the FIFO head, never a launch, hint or unfamiliar workload.
-   Require a full quiet window with twice its entire learned peak above
-   the reserve. Charge it normally and allow only one such worker at a time. */
+/* Only consecutive small learned probes can share the healthy window.
+   A full-size start spends four seconds of pacing. Smaller starts spend
+   proportionally less, always leaving several fresh scans between them. */
+static double nextProbe, lastScan;
+static void update_recovery(Meter m) {
+  if (now <= lastScan || now - lastScan >= 2 || !recovering(m) ||
+      m.cache < cfg.cache + 2 * (ramMiB / 64))
+    nextProbe = 0;
+  lastScan = now;
+}
+/* A sampled FIFO head has already run through discovery. Require a small
+   measured peak, nominal heat and room for the entire probe ceiling. */
 static bool probe_ready(Job *j, Meter m, bool running) {
-  if (j->delay != MEMORY || !j->held || !j->learned || j->seeded || j->launch || j->pending ||
-      j->last != now || j->mem <= 0 || j->estimateMem <= 0 || reserve(j) > ramMiB / 64 ||
-      m.cache < cfg.cache + 2 * reserve(j) ||
-      running || m.manual || m.level != 0 || m.pressure != 1 || m.budget <= 0 ||
-      m.power.thermal >= SERIOUS || m.power.lidSleep || m.cpu >= .65 ||
-      m.swap >= cfg.lowSwap / 2 || m.lag >= cfg.goodLag || m.load >= cfg.lowLoad) {
+  double limit = ramMiB / 64;
+  bool sampled = !j->learned && !j->observing && j->material && j->eligible &&
+                 j->estimateMem == 0 && j->peakMem >= j->mem && j->peakMem <= limit / 2 &&
+                 now - j->queued >= OBSERVE && m.power.thermal == NOMINAL;
+  if (j->delay != MEMORY || !j->held || j->seeded || j->launch || j->pending ||
+      j->guarded || j->priorityOnly || j->child || j->last != now || j->mem <= 0 ||
+      (!sampled && (!j->learned || j->estimateMem <= 0 || reserve(j) > limit)) ||
+      m.cache < cfg.cache + 2 * (sampled ? limit : reserve(j)) || running || !recovering(m)) {
     j->probeSince = 0;
     return false;
   }
   if (!j->probeSince)
     j->probeSince = now;
+  if (j->learned && nextProbe > 0 && now >= nextProbe && now - j->probeSince >= OBSERVE / 2)
+    return true;
   return now - fmax(j->probeSince, lastAdmission) >= 4;
 }
 /* An optional executable hint can greatly exceed a particular invocation's
@@ -568,15 +605,20 @@ static double fill_room(Job *head, double spare, double running, double need) {
   return fmin(ramMiB / 32, fmin(spare / 2, head->fillLimit - running));
 }
 static void schedule(Meter m) {
+  update_recovery(m);
   bool blocked = false, dirty = false, runningProbe = false;
   double runningFills = 0, room = 0;
   uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
-  double cold = browserCold;
+  double cold = browserCold, parents = 0;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    runningProbe |= j->probe;
+    bool sleepingParent = j->waitingChild && j->guarded && !j->held &&
+                          j->last == now && j->cold > 0;
+    if (sleepingParent)
+      parents += j->cold;
+    runningProbe |= j->probe && !sleepingParent;
     resident += j->mem;
     if (!j->held && (j->guarded || j->priorityOnly || j->child))
       cold += j->cold;
@@ -642,6 +684,7 @@ static void schedule(Meter m) {
     }
     line[candidates++] = j;
   }
+  parentCredit = parent_allowance(m, parents, compression_credit(m, cold));
   account_cold(m, cold);
   for (int i = nextLaunch; i < nLaunches; i++)
     if (!launches[i].ticket)
@@ -656,7 +699,7 @@ static void schedule(Meter m) {
     double extra = reserve(j) - (j->held ? j->mem : 0);
     double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
-               : blocked  ? FIFO
+               : blocked  ? (nWaiting ? FIFO : PACE)
                           : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);
     j->delay = pace_waiter(j, m, j->delay);
     bool safety = stale_reservations(j, m, resident, extra);
@@ -721,8 +764,11 @@ static void schedule(Meter m) {
       expired++;
       blocked = true;
     }
+    nextProbe = 0;
     if (probe) {
       j->probe = runningProbe = blocked = true;
+      if (j->learned)
+        nextProbe = now + fmax(OBSERVE / 2, 4 * reserve(j) / (ramMiB / 64));
       probes++;
     }
     if (fill) {

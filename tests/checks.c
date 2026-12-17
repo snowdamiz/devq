@@ -468,6 +468,149 @@ static void test_recovery(void) {
   puts("PASS over-budget probe requires a stable measured FIFO head and spare cache");
 }
 
+static void test_stalled_queue(void) {
+  ramMiB = 49152;
+  cfg = defaults(15, ramMiB);
+  now = 900;
+  lastAdmission = now - 10;
+  Meter m = {.ram = ramMiB, .cpu = .178, .cache = 12000, .lag = 3.1, .swap = 12.8,
+             .swapIn = 7.6, .usedSwap = 26800, .budget = 35738, .load = 6.9, .pressure = 1};
+  Job head = {.delay = MEMORY, .held = true, .mem = 159, .peakMem = 159, .queued = now - 480,
+              .eligible = true, .material = true, .last = now};
+  assert(!probe_ready(&head, m, false));
+  now += 4;
+  head.last = now;
+  assert(probe_ready(&head, m, false));
+  Job started = head;
+  started.held = false;
+  started.active = started.probe = true;
+  started.admitted = now;
+  assert(reserve(&started) == ramMiB / 64);
+  for (int i = 0; i < 13; i++) {
+    Meter v = m;
+    Job j = head;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.pressure = 2; break;
+    case 2: v.power.thermal = FAIR; break;
+    case 3: v.cache = cfg.cache + ramMiB / 32 - 1; break;
+    case 4: v.swap = v.swapIn = cfg.highSwap; break;
+    case 5: j.peakMem = ramMiB / 128 + 1; break;
+    case 6: j.observing = true; break;
+    case 7: j.launch = true; break;
+    case 8: j.seeded = true; break;
+    case 9: j.peakMem = 0; break;
+    case 10: j.queued = now; break;
+    case 11: j.last -= .2; break;
+    case 12: j.delay = FIFO; break;
+    }
+    assert(!probe_ready(&j, v, false) && !j.probeSince);
+  }
+  assert(!probe_ready(&head, m, true));
+  puts("PASS unfamiliar small FIFO head requires a fresh sample, extra reserve and a healthy window");
+
+  assert(parent_allowance(m, 26000, 2500) == ramMiB / 16);
+  assert(parent_allowance(m, 2600, 2500) == 100);
+  assert(parent_allowance(m, 2000, 2500) == 0);
+  m.cache = cfg.cache + 4400;
+  assert(parent_allowance(m, 26000, 2500) == 2200);
+  m.usedSwap = 1900;
+  assert(parent_allowance(m, 26000, 2500) == 1900);
+  /* A larger observed worker must fit the budget after the allowance.
+     It cannot use the small-worker exception if the parent wakes up. */
+  Meter warm = m;
+  warm.power.thermal = FAIR;
+  warm.cache = 12151;
+  warm.usedSwap = 29398;
+  warm.budget = 36025;
+  Job larger = head;
+  larger.mem = larger.peakMem = 426;
+  parentCredit = parent_allowance(warm, 26000, 0);
+  account_cold(warm, 26000);
+  assert(capacity(warm, 38406, 0, 0, 1, false, &larger) == READY);
+  assert(larger.spacing >= OBSERVE / 2);
+  parentCredit = 0;
+  account_cold(warm, 0);
+  assert(capacity(warm, 38406, 0, 0, 1, false, &larger) == MEMORY);
+  larger.probeSince = now - 10;
+  assert(!probe_ready(&larger, warm, false));
+  for (int i = 0; i < 10; i++) {
+    Meter v = m;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.pressure = 2; break;
+    case 2: v.power.thermal = SERIOUS; break;
+    case 3: v.power.lidSleep = true; break;
+    case 4: v.usedSwap = 0; break;
+    case 5: v.swap = cfg.lowSwap; break;
+    case 6: v.cache = cfg.cache; break;
+    case 7: v.lag = cfg.goodLag; break;
+    case 8: v.load = cfg.lowLoad; break;
+    case 9: v.cpu = .65; break;
+    }
+    assert(parent_allowance(v, 26000, 2500) == 0);
+  }
+  /* Exercise schedule and release against expired synthetic identities. */
+  int cwd = open(".", O_RDONLY);
+  char dir[] = "/tmp/devq-sandbox-recovery-XXXXXX";
+  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
+  jobs[0] = (Job){.guarded = true, .priority = true, .material = true, .active = true,
+                  .mem = 37000, .cold = 26000, .last = now};
+  head.pid = getpid();
+  head.priority = true;
+  head.predictionRevision = learnedRuns;
+  head.ticket = 1;
+  jobs[1] = head;
+  nj = 2;
+  schedule(m);
+  assert(!parentCredit && jobs[1].held && jobs[1].delay == MEMORY);
+  jobs[0].waitingChild = true;
+  schedule(m);
+  assert(parentCredit == 1900 && jobs[1].active && !jobs[1].probe);
+  jobs[0].waitingChild = false;
+  schedule(m);
+  assert(!parentCredit && !coldCredit);
+  puts("PASS only quiet parents of waiting workers receive bounded, reversible headroom");
+
+  head.learned = true;
+  head.estimateMem = 180;
+  jobs[1] = jobs[2] = head;
+  jobs[2].ticket = 2;
+  nj = 3;
+  double begin = now + 1;
+  for (int i = 0; i <= 20; i++) {
+    now = begin + i * .2;
+    jobs[1].last = jobs[2].last = now;
+    schedule(m);
+    if (i < 20)
+      assert(jobs[1].held && jobs[2].held);
+  }
+  assert(jobs[1].probe && jobs[2].held && jobs[2].delay == PACE);
+  assert(nextProbe > now && nextProbe < now + 1);
+  now += .2;
+  jobs[2].last = now;
+  schedule(m);
+  assert(jobs[2].held && !jobs[2].probeSince);
+  jobs[1] = jobs[2];
+  nj = 2;
+  for (int i = 0; i <= 4; i++) {
+    now = begin + 4.4 + i * .2;
+    jobs[1].last = now;
+    schedule(m);
+    if (i < 4)
+      assert(jobs[1].held);
+  }
+  assert(jobs[1].probe && nextProbe > now);
+  m.pressure = 2;
+  now += .2;
+  schedule(m);
+  assert(nextProbe == 0);
+  assert(unlink("held") == 0 && fchdir(cwd) == 0 && rmdir(dir) == 0);
+  close(cwd);
+  nj = nWaiting = 0;
+  puts("PASS consecutive learned probes reuse healthy scans only after exit and reset on pressure");
+}
+
 static void test_backfill(void) {
   cores = 15;
   ramMiB = 49152;
@@ -628,6 +771,7 @@ int main(void) {
   test_paused_memory();
   test_recovery();
   test_backfill();
+  test_stalled_queue();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

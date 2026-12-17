@@ -95,7 +95,7 @@ typedef struct {
   uint64_t ticket, fillThrough;
   bool launch, gitLaunch, detachedTest, gitReader;
   int stream;
-  bool eligible, held, active, observing, child, priority, priorityOnly, material;
+  bool eligible, held, active, observing, child, waitingChild, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted, probe;
 } Job;
 

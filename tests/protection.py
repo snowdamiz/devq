@@ -172,6 +172,36 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
         wait(lambda: not queue())
         assert one.poll() is None and two.poll() is None
         print('PASS only the learned FIFO head probes above budget after memory pressure clears')
+
+        stop_fixture(one)
+        stop_fixture(two)
+        # The earlier one-second review would discard the anchor's forecast
+        # before the probe window finishes. Use the normal review interval.
+        daemon.terminate()
+        assert daemon.wait(timeout=4) == 0
+        (state / 'policy').write_bytes(sp.check_output([lab, 'defaults'], cwd=state))
+        meter()
+        daemon = start(lab, 'serve')
+        wait(lambda: 'Admission open' in status() and 'Patterns 1 ' in status())
+        holder = start(anchor, 'idle')
+        wait(lambda: os.getpriority(os.PRIO_PROCESS, holder.pid) == 10)
+        unfamiliar = state / 'unfamiliar'
+        shutil.copy2(root / 'build/worker', unfamiliar)
+        meter(pressure=2)
+        wait(lambda: 'VM pressure 2' in status())
+        fresh = start(unfamiliar, 'cpu')
+        wait(lambda: waiting_for(fresh, 'memory budget'))
+        follower = start(learner, 'cpu')
+        wait(lambda: waiting_for(follower, 'earlier worker ahead', 4.2))
+        assert stopped(fresh) and stopped(follower) and 'Probes 0' in status()
+        meter()
+        wait(lambda: not stopped(fresh))
+        wait(lambda: 'Probes 1' in status() and waiting_for(follower, 'memory budget'))
+        assert 'Safety releases 0' in status()
+        assert fresh.poll() is None and stopped(follower)
+        stop_fixture(holder)
+        wait(lambda: not queue() and not stopped(follower))
+        print('PASS sampled worker resumes first after recovery while its learned follower waits')
     finally:
         for p in reversed(children):
             stop_fixture(p)

@@ -176,10 +176,10 @@ static void status(FILE *out, Meter m) {
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"
-          "   Charged %.1f GiB   Compression estimate %.1f GiB\n",
+          "   Charged %.1f GiB   Compression estimate %.1f GiB   Idle parent allowance %.1f GiB\n",
           watch, light, guard + nBrowsers, nPatterns, learnedRuns, nHints,
           100 * share.jobs, 100 * share.other, 100 * share.system, 100 * share.unknown,
-          (charged - coldCredit) / 1024, coldCredit / 1024);
+          (charged - coldCredit) / 1024, (coldCredit - parentCredit) / 1024, parentCredit / 1024);
   fprintf(out, "  PID  State       CPU cores    MiB  Prediction        Executable\n");
   for (int i = 0; i < nBrowsers; i++) {
     BrowserTree *b = browsers + i;
