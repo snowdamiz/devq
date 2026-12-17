@@ -1,4 +1,19 @@
+import CoreGraphics
 import Foundation
+
+struct PanelDrag {
+  let origin: CGPoint
+  let grab: CGPoint
+  private(set) var moving = false
+
+  // Keep the same point under the cursor even as the window crosses displays.
+  mutating func position(at pointer: CGPoint) -> CGPoint? {
+    let next = CGPoint(x: pointer.x - grab.x, y: pointer.y - grab.y)
+    guard moving || hypot(next.x - origin.x, next.y - origin.y) >= 3 else { return nil }
+    moving = true
+    return next
+  }
+}
 
 struct Worker: Identifiable {
   let id: Int

@@ -1,6 +1,36 @@
 import AppKit
 import SwiftUI
 
+struct DragSurface: NSViewRepresentable {
+  final class Handle: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+      addCursorRect(bounds, cursor: .openHand)
+    }
+  }
+
+  func makeNSView(context: Context) -> Handle { Handle() }
+  func updateNSView(_ view: Handle, context: Context) {}
+}
+
+private struct Grip: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hovering = false
+  let floating: Bool
+
+  var body: some View {
+    Capsule()
+      .fill(.primary.opacity(hovering ? 0.42 : 0.22))
+      .frame(width: hovering ? 40 : 32, height: 4)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
+      .frame(maxWidth: .infinity).frame(height: 17)
+      .overlay { DragSurface() }
+      .onHover { hovering = $0 }
+      .help(floating ? "Drag to move DevQ" : "Drag out to keep DevQ floating")
+  }
+}
+
 struct Tuning: View {
   @ObservedObject var model: Dashboard
   let policy: Policy
@@ -79,8 +109,10 @@ struct Tuning: View {
           )
           .background(.primary.opacity(0.07), in: Circle())
         }.buttonStyle(.plain).keyboardShortcut(.cancelAction).help("Back without saving")
-        Text("Tuning").font(.system(size: 19, weight: .semibold))
-        Spacer()
+        HStack {
+          Text("Tuning").font(.system(size: 19, weight: .semibold))
+          Spacer()
+        }.frame(height: 36).overlay { DragSurface() }
         Button {
           model.apply()
         } label: {
@@ -90,6 +122,7 @@ struct Tuning: View {
           .disabled(!valid || !changed || !model.current.online)
           .opacity(valid && changed && model.current.online ? 1 : 0.42)
       }.frame(height: 36)
+        .padding(.leading, model.floating ? 15 : 0)
       HStack(spacing: 2) {
         ForEach([false, true], id: \.self) { option in
           let chosen = option == model.manual
@@ -186,19 +219,21 @@ struct PopoverView: View {
 
   var header: some View {
     HStack(spacing: 8) {
-      Image(nsImage: Art.icon(96)).resizable().interpolation(.high).frame(width: 34, height: 34)
-        .padding(.leading, -3)
-      Text("DevQ").font(.system(size: 18, weight: .semibold)).tracking(-0.4)
-      Spacer()
-      if snap.online {
-        HStack(spacing: 6) {
-          Circle().fill(statusColor).frame(width: 6, height: 6)
-            .shadow(color: statusColor.opacity(0.55), radius: 3)
-          Text(snap.gateTitle)
-            .font(.system(size: 11.5, weight: .medium))
-        }.padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(statusColor)
-          .background(statusColor.opacity(dark ? 0.10 : 0.09), in: Capsule())
-      }
+      HStack(spacing: 8) {
+        Image(nsImage: Art.icon(96)).resizable().interpolation(.high).frame(width: 34, height: 34)
+          .padding(.leading, -3)
+        Text("DevQ").font(.system(size: 18, weight: .semibold)).tracking(-0.4)
+        Spacer()
+        if snap.online {
+          HStack(spacing: 6) {
+            Circle().fill(statusColor).frame(width: 6, height: 6)
+              .shadow(color: statusColor.opacity(0.55), radius: 3)
+            Text(snap.gateTitle)
+              .font(.system(size: 11.5, weight: .medium))
+          }.padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(statusColor)
+            .background(statusColor.opacity(dark ? 0.10 : 0.09), in: Capsule())
+        }
+      }.overlay { DragSurface() }
       Menu {
         if snap.online {
           Text(
@@ -219,6 +254,7 @@ struct PopoverView: View {
           width: 24, height: 24)
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More options")
     }
+    .padding(.leading, model.floating ? 15 : 0)
   }
   var overview: some View {
     VStack(spacing: 0) {
@@ -274,6 +310,7 @@ struct PopoverView: View {
       }
     }.padding(.horizontal, 21).padding(.top, 17).padding(.bottom, 17)
       .frame(width: 390, height: 578, alignment: .top)
+      .overlay(alignment: .top) { Grip(floating: model.floating) }
       .background {
         ZStack {
           Rectangle().fill(.ultraThinMaterial)

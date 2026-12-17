@@ -13,7 +13,7 @@ sh install.sh
 sh menu/install.sh
 ```
 
-DevQ starts at login. Click **Q** in the menu bar to see what’s running.
+DevQ starts at login. Click **Q** in the menu bar to see what’s running. Drag the top of the panel to keep it floating above your work.
 
 - **Jobs** groups automated browsers with their helpers. **Other** shows busy apps and services.
 - **Waiting** shows why a job paused and how long it’s been waiting.

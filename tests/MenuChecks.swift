@@ -1,7 +1,16 @@
+import CoreGraphics
 import Foundation
 
 @main struct Checks {
   static func main() throws {
+    let origin = CGPoint(x: -820, y: 766)
+    var drag = PanelDrag(origin: origin, grab: CGPoint(x: 206, y: 582))
+    precondition(drag.position(at: CGPoint(x: -615, y: 1349)) == nil)
+    precondition(drag.position(at: CGPoint(x: -620, y: 1340)) == CGPoint(x: -826, y: 758))
+    precondition(drag.position(at: CGPoint(x: -758, y: 1154)) == CGPoint(x: -964, y: 572))
+    precondition(drag.position(at: CGPoint(x: -614, y: 1348)) == origin)
+    precondition(drag.position(at: CGPoint(x: 340, y: 720)) == CGPoint(x: 134, y: 138))
+    print("PASS live panel movement, click tolerance, reversal and cross-display coordinates")
     let input = """
       DevQ 2  2026-01-01 12:34:00 UTC   8 CPUs, 16.0 GiB RAM
       CPU 93.7%   Load 13.00   Swap I/O 0.2 MiB/s   Swap used 1.9 GiB   Wake delay 2.8 ms   VM pressure 1

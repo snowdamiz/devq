@@ -31,6 +31,8 @@ Use the short command `devq` if `~/.local/bin` is already on your PATH. The sour
 
 ## Menu bar
 
+**Keep DevQ in view** by dragging the grip or title away from the menu bar. The panel floats above other windows and stays live. Drag the same area to move it. Close it with **×** and click **Q** to open it back in the menu bar.
+
 Choose the Q in the menu bar. Its number is the count of waiting workers. The menu follows the system appearance. It reads the local controller every two seconds. The graph shows the last 5, 15 or 60 minutes and leaves gaps during sleep. **Mac CPU** measures the whole machine. **Jobs** includes managed work and observed workers, sorted by CPU use. **Waiting** shows each hold's reason, position and duration. **Other** lists up to eight other busy processes in this account. Its CPU estimate includes system services, other accounts and activity between samples. The split is approximate because the Mac and process meters use different averaging windows. Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load, thermal state and the number of learned patterns.
 
 **Tune the queue** by clicking the mode button at bottom right. Choose **Manual** to edit thresholds, then **Apply**. Pace sets the point where DevQ starts spacing out new jobs. Hold sets the upper threshold. Load matters under CPU contention. Swap I/O is measured in MiB per second. Increasing the memory reserve leaves more room for other apps. Lowering the wake delay threshold makes the controller more sensitive to scheduling stalls.
