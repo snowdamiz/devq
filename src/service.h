@@ -73,6 +73,8 @@ int main(int argc, char **argv) {
   }
   if (!dry)
     record_policy();
+  if (!dry && !listen_for_launches())
+    fprintf(stderr, "DevQ browser admission unavailable. Check browser.sock.\n");
   signal(SIGINT, onexit);
   signal(SIGTERM, onexit);
   signal(SIGHUP, onexit);
@@ -146,6 +148,10 @@ int main(int argc, char **argv) {
   if (!dry) {
     save_learning();
     journal();
+    if (listener >= 0) {
+      close(listener);
+      unlink(endpoint.sun_path);
+    }
     unlink("status");
     unlink("waiting");
   }

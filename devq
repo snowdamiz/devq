@@ -10,6 +10,7 @@ case "${1:-}" in
     cat <<'HELP'
 devq status                     Show the live scheduler and workers
 devq run -- COMMAND [ARGS...]   Run once with queue notices on stderr
+devq wait browser               Wait for capacity before one browser launch
 devq why [--json] [PID]         Check holds on a local PID and its descendants
 devq history [minutes]          Summarize recent load and waiting
 devq agents [status|install|remove]
@@ -21,7 +22,7 @@ HELP
     exit 0 ;;
 esac
 case "${1:-}" in
-  why|run) exec "$d/devqd" client "$state" "$@" ;;
+  why|run|wait) exec "$d/devqd" client "$state" "$@" ;;
   agents) exec /usr/bin/python3 "$d/agents.py" "${2:-status}" ;;
 esac
 cd "$state"
@@ -60,5 +61,5 @@ case "${1:-status}" in
    if ! /usr/bin/cmp -s policy applied; then echo "Check applied and policy in $state. Use canonical numeric values. Safety and nice are startup-only." >&2; exit 1; fi
    echo "DevQ confirmed the policy without a restart." ;;
  preview) exec "$d/devqd" preview ;;
- *) echo 'Usage: devq [status|why [--json] [PID]|run -- command ...|agents [status|install|remove]|history [minutes]|on|off|preview|reload]' >&2; exit 2 ;;
+ *) echo 'Usage: devq [status|why [--json] [PID]|wait browser|run -- command ...|agents [status|install|remove]|history [minutes]|on|off|preview|reload]' >&2; exit 2 ;;
 esac

@@ -3,10 +3,7 @@
 static void publish_waits(void) {
   static double last;
   static bool pending;
-  int n = 0;
-  for (int i = 0; i < nj; i++)
-    if (jobs[i].held)
-      n++;
+  int n = nWaiting;
   if (!n && !pending && last && now - last < 2)
     return;
   struct proc_bsdinfo owner;
@@ -16,11 +13,14 @@ static void publish_waits(void) {
   if (!f)
     return;
   fprintf(f, "v1 %d %llu %.6f %d\n", getpid(), birthof(&owner), now, n);
-  for (int i = 0; i < nj; i++) {
-    Job *j = jobs + i;
-    if (j->held)
-      fprintf(f, "%d %llu %.6f %d %d\n", j->pid, j->birth, j->queued, j->position, j->delay);
+  for (int i = 0; i < n; i++) {
+    Job *j = line[i];
+    fprintf(f, "%d %llu %.6f %d %d\n", j->pid, j->birth, j->queued, j->position, j->delay);
   }
+  /* Existing wrappers ignore this suffix and still verify stopped workers. */
+  for (int i = 0; i < n; i++)
+    if (line[i]->launch)
+      fprintf(f, "browser %d\n", i + 1);
   bool failed = ferror(f);
   if (fclose(f) || failed || rename("waiting.new", "waiting"))
     return;
@@ -29,10 +29,11 @@ static void publish_waits(void) {
 }
 typedef struct {
   int pid, position, reason;
+  bool launch;
   uint64_t birth;
   double since;
 } Notice;
-static Notice notices[MAXJ];
+static Notice notices[MAXJ + SOMAXCONN];
 static bool in_tree(int pid, int root) {
   if (!root)
     return true;
@@ -84,18 +85,30 @@ static int read_waits(const char *path, int root) {
   uint64_t birth;
   double stamp;
   if (fscanf(f, "v1 %d %llu %lf %d", &owner, &birth, &stamp, &total) != 4 ||
-      total < 0 || total > MAXJ || !live_owner(owner, birth, stamp))
+      total < 0 || total > (int)COUNT(notices) || !live_owner(owner, birth, stamp))
     goto invalid;
   for (int i = 0; i < total; i++) {
-    Notice a;
+    Notice a = {0};
     if (fscanf(f, "%d %llu %lf %d %d", &a.pid, &a.birth, &a.since, &a.position, &a.reason) != 5 ||
         a.pid <= 1 || a.reason <= READY || a.reason >= REASONS || a.position != i + 1 ||
         !(a.since > 0 && a.since <= stamp))
       goto invalid;
+    notices[i] = a;
+  }
+  int pos;
+  while (fscanf(f, " browser %d", &pos) == 1) {
+    if (pos < 1 || pos > total || notices[pos - 1].launch)
+      goto invalid;
+    notices[pos - 1].launch = true;
+  }
+  if (!feof(f) || ferror(f))
+    goto invalid;
+  for (int i = 0; i < total; i++) {
+    Notice a = notices[i];
     if (!in_tree(a.pid, root))
       continue;
     enum HoldState state = process_state(a.pid, a.birth);
-    if (state == GONE || state == RUNNING)
+    if (state == GONE || (!a.launch && state == RUNNING))
       continue;
     if (state == UNVERIFIED || a.reason == RELEASE_PENDING)
       goto invalid;
@@ -315,6 +328,16 @@ static int client_main(const char *state, int argc, char **argv) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof(path), "%s/waiting", state) >= (int)sizeof(path))
     return 2;
+  if (EQ(argv[0], "wait")) {
+    if (argc == 2 && EQ(argv[1], "browser"))
+      return await_browser(state);
+    if (argc == 2 && IS(argv[1], "--help", "-h")) {
+      puts("devq wait browser\nWait for one launch. Start the browser only on exit 0.");
+      return 0;
+    }
+    fprintf(stderr, "Usage: devq wait browser\n");
+    return 2;
+  }
   if (argc == 1 && EQ(argv[0], "status"))
     return show_status();
   if (argc >= 2 && IS(argv[1], "-h", "--help")) {

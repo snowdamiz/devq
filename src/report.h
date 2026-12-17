@@ -48,16 +48,21 @@ static void other_activity(FILE *out) {
   }
 }
 
+static const char *prediction(Job *j) {
+  if (j->launch)
+    return "launch";
+  return j->learned ? "learned" : j->seeded ? "hint" : "sample";
+}
 static void status(FILE *out, Meter m) {
   time_t t = time(NULL);
   char when[64];
   strftime(when, sizeof(when), "%F %T %Z", localtime(&t));
-  int waiting = 0, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
+  int waiting = nWaiting, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (j->held)
-      waiting++;
-    else if (j->observing)
+      continue;
+    if (j->observing)
       watch++;
     else if (!j->material)
       light++;
@@ -112,17 +117,17 @@ static void status(FILE *out, Meter m) {
   }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (!dry && !j->material && !j->observing)
+    if (j->held || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
-            j->held ? 0 : j->cpu, j->mem,
-            j->learned  ? "learned"
-            : j->seeded ? "hint"
-                        : "sample",
-            j->estimateMem, j->exe);
-    if (j->held)
-      fprintf(out, "  #%d  %.1fs  %s", j->position, now - j->queued, reasons[j->delay]);
+            j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);
     fputc('\n', out);
+  }
+  for (int i = 0; i < nWaiting; i++) {
+    Job *j = line[i];
+    fprintf(out, "%5d  waiting         0.00  %5.0f  %-7s %6.0fM  %s  #%d  %.1fs  %s\n",
+            j->pid, j->mem, prediction(j),
+            j->estimateMem, j->exe, j->position, now - j->queued, reasons[j->delay]);
   }
   other_activity(out);
 }
@@ -152,17 +157,14 @@ static void record_metrics(Meter m) {
   then = now;
   if (!ready || access("no-history", F_OK) == 0)
     return;
-  int active = 0, waiting = 0;
-  double oldest = 0, used = browserMem, head = 0;
+  int active = 0, waiting = nWaiting;
+  double oldest = waiting ? now - line[0]->queued : 0, used = browserMem;
+  double head = waiting ? reserve(line[0]) - line[0]->mem : 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held) {
+    if (j->held)
       used += j->mem;
-      if (!waiting)
-        head = reserve(j) - j->mem;
-      waiting++;
-      oldest = fmax(oldest, now - j->queued);
-    } else if (j->material && !j->priorityOnly) {
+    else if (j->material && !j->priorityOnly) {
       active++;
       used += reserve(j);
     } else

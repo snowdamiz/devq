@@ -20,6 +20,7 @@ The tests build locally, run a private queue with disposable workers and simulat
 | Command | Result |
 | --- | --- |
 | `~/.local/bin/devq status` | Current load, queue, predictions and workers. Exit 3 means the report is stale or unavailable. |
+| `~/.local/bin/devq wait browser` | Wait for capacity before one automated browser launch. Start only on exit 0. |
 | `~/.local/bin/devq preview` | About two seconds of read-only sampling, including light jobs |
 | `~/.local/bin/devq history 30` | Utilization, pressure and time spent waiting over the last 30 minutes |
 | `~/.local/bin/devq reload` | Validate and apply policy and optional profiles without releasing the queue |
@@ -62,6 +63,10 @@ DevQ checks the current account roughly five times per second. A noninteractive 
 An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. DevQ compares birth times with the previous successful scan so a delay in sampling preserves eligibility for new work. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ briefly suspends eligible new leaf processes individually with SIGSTOP. It releases them in arrival order with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
 
 DevQ measures CPU use, one-minute load, wired and reclaimable memory, macOS memory pressure, swap space, the rate of swap reads and writes, and excess wake-up delay of a 50 ms timer. Timer delay is a scheduling proxy for responsiveness. It cannot measure what a person sees on screen. Full CPU use alone is fine. Busy CPUs with rising backlog, sustained swapping, shrinking cache under warning pressure, or wake delays reduce the admission budget and increase time between starts. Critical memory pressure closes ordinary admission. The controller re-evaluates the queue each pass. There is no fixed job count.
+
+Workers join the line when they first qualify for admission. A browser launcher can join just before starting Chrome by running `~/.local/bin/devq wait browser`. Both share one first-in, first-out queue. Smaller jobs wait behind earlier requests. Within one scan, process start time breaks ties while browser requests retain connection order. Lower CPU priority affects running workers only. Cancelling a request closes its connection. The next job moves up automatically.
+
+Each browser request asks for one start. DevQ uses the average footprint and CPU of current automated browsers, falling back to its heavy-worker threshold. It leaves one observation window between browser starts so it can measure the new load. There is no limit on the number of active browsers. The request appears in Waiting and `devq why`. Only the local controller can admit it. If the controller disconnects, the command exits 3. A client never needs to release a slot.
 
 For automated browsers launched by background jobs, DevQ groups the browser and its helpers in one row with the launcher PID. It charges each process once using its current CPU and memory footprint. Browser processes stay free to run while their combined cost can delay new workers. Personal browser windows stay outside the job budget. Detached services such as macOS Metal compilation contribute to Other because their ownership cannot be established from the process tree.
 

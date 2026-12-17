@@ -364,6 +364,7 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
     return CPU;
   return READY;
 }
+#include "launch.h"
 static void schedule(Meter m) {
   bool blocked = false, dirty = false;
   double used = browserMem, cpu = browserCPU;
@@ -395,32 +396,76 @@ static void schedule(Meter m) {
       priority(j);
     }
   }
-  /* A waiting job still occupies memory. Charge its current footprint
-     now and only its incremental peak when deciding whether it fits. */
-  for (int i = 0; i < nj; i++)
-    if (jobs[i].held)
-      used += jobs[i].mem;
+  /* One admission order across both types of work. The first eligible scan
+     assigns a ticket. Workers discovered together are already in birth order.
+     Observation time before joining never moves a worker ahead of a waiter. */
+  if (!dry)
+    accept_launches();
+  int candidates = 0, nextLaunch = 0;
+  for (int i = 0; i < nLaunches; i++) {
+    Job *j = launches + i;
+    j->estimateMem = nBrowsers ? browserMem / nBrowsers : ramMiB / 64;
+    j->estimateCPU = nBrowsers ? browserCPU / nBrowsers : .5;
+    line[candidates++] = j;
+  }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->pending || j->active || !j->material || j->observing)
+    if (j->held)
+      used += j->mem;
+    else if (j->active || !j->material || j->observing)
       continue;
-    double extra = reserve(j) - (j->held ? j->mem : 0);
-    bool safety = j->held && now - j->queued >= cfg.wait && now - lastAdmission >= 4;
-    j->delay =
-        blocked ? FIFO : delay_for(m, used, extra, cpu, fmax(j->cpu, j->estimateCPU), n == 0);
-    if (j->delay != READY && !safety) {
-      if (j->held || park(j)) {
-        blocked = true;
-        continue;
+    if (!j->ticket) {
+      /* Interleave new arrivals within the scan by birth, preserving socket
+         accept order and all tickets issued on previous scans. */
+      while (nextLaunch < nLaunches && launches[nextLaunch].birth <= j->birth) {
+        if (!launches[nextLaunch].ticket)
+          launches[nextLaunch].ticket = ++nextTicket;
+        nextLaunch++;
       }
-      /* If target checks changed during admission, never lower its priority. */
+      j->ticket = ++nextTicket;
+    }
+    line[candidates++] = j;
+  }
+  for (int i = nextLaunch; i < nLaunches; i++)
+    if (!launches[i].ticket)
+      launches[i].ticket = ++nextTicket;
+  qsort(line, candidates, sizeof(*line), by_ticket);
+  nWaiting = 0;
+  for (int i = 0; i < candidates; i++) {
+    Job *j = line[i];
+    double extra = reserve(j) - (j->held ? j->mem : 0);
+    double demand = fmax(j->cpu, j->estimateCPU);
+    bool safety = !blocked && (j->held || (j->launch && j->position)) &&
+                  now - j->queued >= cfg.wait && now - lastAdmission >= 4;
+    j->delay = j->pending ? RELEASE_PENDING
+               : blocked  ? FIFO
+                          : delay_for(m, used, extra, cpu, demand, n == 0);
+    if (j->launch && j->delay == READY && now - lastLaunch < OBSERVE)
+      j->delay = PACE;
+    if (safety && !j->pending)
+      j->delay = READY;
+    if (j->launch) {
+      if (!notify_launch(j))
+        continue;
+      if (j->delay == READY) {
+        lastLaunch = now;
+        if (j->position)
+          released++;
+      } else if (!j->position)
+        queued++;
+    } else if (j->delay == READY && j->held) {
+      if (release(j))
+        dirty = true;
+    } else if (j->delay != READY && !j->held && !park(j)) {
+      /* A target which became unsafe to control must keep running. */
       j->guarded = true;
       j->priorityOnly = true;
     }
-    if (j->held) {
-      if (!release(j))
-        continue;
-      dirty = true;
+    if (j->held || (j->launch && j->delay != READY)) {
+      line[nWaiting++] = j;
+      j->position = nWaiting;
+      blocked = true;
+      continue;
     }
     if (safety)
       expired++;
@@ -429,16 +474,10 @@ static void schedule(Meter m) {
     admitted++;
     n++;
     used += extra;
-    cpu += fmax(j->cpu, j->estimateCPU);
-    priority(j);
+    cpu += demand;
+    if (!j->launch)
+      priority(j);
   }
-  int position = 0;
-  for (int i = 0; i < nj; i++)
-    if (jobs[i].held) {
-      jobs[i].position = ++position;
-      if (jobs[i].delay == READY)
-        jobs[i].delay = RELEASE_PENDING;
-    }
   if (dirty || journalDirty)
     journal();
 }

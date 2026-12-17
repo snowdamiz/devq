@@ -81,6 +81,9 @@ typedef struct {
   double estimateMem, estimateCPU;
   enum Delay delay;
   int position;
+  uint64_t ticket;
+  bool launch;
+  int stream;
   bool eligible, held, active, observing, child, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending;
 } Job;
