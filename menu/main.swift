@@ -108,8 +108,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     if event.type == .leftMouseDown { drag = nil }
     guard let window = event.window, window === host.view.window else { return event }
     let point = event.locationInWindow
-    if event.type == .leftMouseDown, window.contentView?.hitTest(point) is DragSurface.Handle {
-      drag = PanelDrag(origin: window.frame.origin, grab: point)
+    if event.type == .leftMouseDown {
+      if window.contentView?.hitTest(point) is DragSurface.Handle {
+        drag = PanelDrag(origin: window.frame.origin, grab: point)
+      } else if model.floating && !window.isKeyWindow {
+        // Give SwiftUI controls the first click after working in another app.
+        window.makeKey()
+      }
     }
     guard drag != nil else { return event }
 
