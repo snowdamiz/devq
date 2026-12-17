@@ -85,8 +85,15 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-') as tmp:
     load(normal)
     check(lambda:not stopped(busy) and not stopped(mem))
     assert nice(busy)==10 and nice(mem)==10
-    time.sleep(.6)
-    end(busy);end(mem);time.sleep(.6);end(d)
+    # Synchronize on the controller's observations. Process exit alone does
+    # not mean the next scan has recorded both completed runs.
+    def running_pair():
+        report=Path('status').read_text()
+        return all(f'{p.pid}  running ' in report for p in (busy,mem))
+    check(running_pair,6)
+    end(busy);end(mem)
+    check(lambda:'Patterns 2 ' in Path('status').read_text(),6)
+    end(d)
     records=Path('patterns').read_text()
     assert 'SECRET' not in records and 'cassowary' not in records and tmp not in records
     assert len(records.splitlines())==2,records
@@ -177,10 +184,13 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-') as tmp:
     d=daemon();check(lambda:not stopped(worker));assert stopped(external)
     ok('recovery after simulated controller crash')
     worker=make('aster','idle');check(lambda:stopped(worker))
-    time.sleep(6.25);check(lambda:not stopped(worker))
+    check(lambda:any(w['wait_seconds']>=6.2 for w in why(worker.pid)['workers']),9)
+    assert stopped(worker) and why(worker.pid)['workers'][0]['reason']=='critical memory pressure'
+    load(normal)
+    check(lambda:not stopped(worker))
     assert not stopped(prior) and nice(prior)==0 and stopped(external)
     check(lambda:Path('held').read_text()=='')
-    ok('bounded wait safety release')
+    ok('expiry cannot override critical pressure, worker resumes on recovery')
     original=Path('policy').read_text()
     def reload_value(v):
         Path('policy').write_text(v);Path('reload').touch()

@@ -53,6 +53,14 @@ static const char *prediction(Job *j) {
     return "launch";
   return j->learned ? "learned" : j->seeded ? "hint" : "sample";
 }
+static const char *const thermalNames[] = {"nominal", "fair", "serious", "critical"};
+static const char *protection(Meter m) {
+  if (m.cause == HEAT)
+    return "heat";
+  if (m.cause == LID)
+    return "lid";
+  return m.cause == COOLING ? "cooling" : "none";
+}
 static void status(FILE *out, Meter m) {
   time_t t = time(NULL);
   char when[64];
@@ -94,11 +102,10 @@ static void status(FILE *out, Meter m) {
           "CPU %.1f%%   Load %.2f   Swap I/O %.1f MiB/s   Swap used %.1f GiB   Wake delay %.1f ms  "
           " VM pressure %d\n",
           m.cpu * 100, m.load, m.swap, m.usedSwap / 1024, m.lag, m.pressure);
-  fprintf(out, "Admission %s   Estimated budget %.1f GiB   Spacing %.2fs\n",
-          m.level >= 1  ? "waiting"
-          : m.level > 0 ? "paced"
-                        : "open",
-          m.budget / 1024, m.pace);
+  fprintf(out, "Admission %s   Estimated budget %.1f GiB   Spacing %.2fs"
+               "   Thermal %s   Protection %s\n",
+          m.level >= 1 ? "waiting" : m.pace > 0 ? "paced" : "open",
+          m.budget / 1024, m.pace, thermalNames[m.power.thermal], protection(m));
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu\n",
@@ -171,22 +178,36 @@ static void record_metrics(Meter m) {
       used += j->mem;
   }
   struct stat st;
-  if (stat("history.csv", &st) == 0 && st.st_size >= 2097152 &&
-      rename("history.csv", "history.previous.csv"))
-    return;
+  /* Keep the previous schema readable. Start a fresh segment once on upgrade. */
+  static bool checked;
+  if (stat("history.csv", &st) == 0 && st.st_size) {
+    bool rotate = st.st_size >= 2097152;
+    if (!checked) {
+      char header[512];
+      FILE *old = fopen("history.csv", "r");
+      if (!old)
+        return;
+      rotate |= !fgets(header, sizeof(header), old) || !strstr(header, ",thermal,lid_sleep,cooling");
+      fclose(old);
+    }
+    if (rotate && rename("history.csv", "history.previous.csv"))
+      return;
+  }
+  checked = true;
   FILE *f = fopen("history.csv", "a");
   if (!f)
     return;
   if (!fstat(fileno(f), &st) && !st.st_size)
     fputs("time,controller,interval,cpu,system,load,swap_io,swap_mib,wake_ms,pressure,active,"
           "waiting,oldest_s,queued,released,safety,admitted,budget_mib,charged_mib,head_mib,cache_"
-          "mib,stress\n",
+          "mib,stress,thermal,lid_sleep,cooling\n",
           f);
   fprintf(f,
           "%lld,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.2f,%d,%d,%d,%.1f,%lu,%lu,%lu,%lu,%.0f,%.0f,%.0f,"
-          "%.0f,%.3f\n",
+          "%.0f,%.3f,%d,%d,%d\n",
           (long long)time(NULL), getpid(), elapsed, 100 * (sum - idle) / sum, 100 * system / sum,
           m.load, m.swap, m.usedSwap, m.lag, m.pressure, active, waiting, oldest, queued, released,
-          expired, admitted, m.budget, used, head, m.cache, m.level);
+          expired, admitted, m.budget, used, head, m.cache, m.level, m.power.thermal,
+          m.power.lidSleep, m.cause == COOLING);
   fclose(f);
 }

@@ -19,8 +19,21 @@ static void setlevel(Meter *m) {
   m->pace = 4 * m->level / (1.05 - m->level);
   m->budget = fmax(0, m->ram - m->wired - cfg.cache) * (1 - m->level);
 }
+/* Hold new work through one full measurement window after heat or a
+   closed-lid wake. Uptime excludes sleep, so sleep alone cannot clear it. */
+static void apply_power(Meter *m, double *holdUntil) {
+  bool hot = m->power.thermal >= SERIOUS;
+  if (hot || m->power.lidSleep)
+    *holdUntil = now + 4;
+  if (now < *holdUntil) {
+    m->cause = hot ? HEAT : m->power.lidSleep ? LID : COOLING;
+    m->level = 1;
+    m->budget = 0;
+  } else if (m->power.thermal == FAIR)
+    m->pace = fmax(m->pace, OBSERVE);
+}
 static Meter measure(double lag) {
-  static double last, rate, busy, system;
+  static double last, rate, busy, system, holdUntil;
   static bool sampled;
   static uint64_t io;
   static uint32_t ticks[CPU_STATE_MAX];
@@ -82,14 +95,20 @@ static Meter measure(double lag) {
 #ifdef LAB
   FILE *f = fopen("meter", "r");
   if (f) {
-    int fields = fscanf(f, "%lf %lf %lf %d %lf", &m.load, &m.swap, &m.lag, &m.pressure, &m.cpu);
+    int heat = 0, lid = 0;
+    int fields = fscanf(f, "%lf %lf %lf %d %lf %d %d", &m.load, &m.swap, &m.lag, &m.pressure,
+                        &m.cpu, &heat, &lid);
     fclose(f);
-    if (fields != 5)
+    if (fields < 5 || heat < NOMINAL || heat > CRITICAL || lid < 0 || lid > 1)
       exit(6);
+    m.power = (Power){heat, lid != 0};
     m.cache = m.ram * .25;
     m.wired = m.ram * .12;
   }
+#elif !defined(UNIT_TEST)
+  m.power = read_power();
 #endif
   setlevel(&m);
+  apply_power(&m, &holdUntil);
   return m;
 }

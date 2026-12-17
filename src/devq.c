@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/event.h>
+#include "power.h"
 
 #define MIB (1024. * 1024.)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -44,6 +45,9 @@ enum Delay {
   CPU,
   FIFO,
   RELEASE_PENDING,
+  HEAT,
+  LID,
+  COOLING,
   REASONS
 };
 static const char *const reasons[REASONS] = {"ready",
@@ -56,7 +60,10 @@ static const char *const reasons[REASONS] = {"ready",
                                              "memory budget",
                                              "predicted CPU contention",
                                              "earlier worker ahead",
-                                             "release pending"};
+                                             "release pending",
+                                             "thermal pressure",
+                                             "closed-lid sleep",
+                                             "cooling down"};
 typedef struct {
   double lowLoad, highLoad, lowSwap, highSwap, cache, goodLag, wait;
   int nice;
@@ -65,6 +72,7 @@ typedef struct {
   double load, swap, lag, ram, wired, cache, usedSwap, level, pace, budget;
   double cpu, system;
   int pressure;
+  Power power;
   enum Delay cause;
 } Meter;
 typedef struct {

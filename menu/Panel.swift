@@ -157,7 +157,7 @@ struct Tuning: View {
       } else {
         HStack {
           Text(
-            model.manual ? "Automatic safety releases stay on." : "Adaptive scheduling is enabled."
+            model.manual ? "Thermal protection stays on." : "Adaptive scheduling is enabled."
           )
           .font(.system(size: 11.5)).foregroundStyle(.secondary)
           Spacer()
@@ -178,8 +178,10 @@ struct PopoverView: View {
   @Environment(\.colorScheme) var scheme
   var snap: Snapshot { model.current }
   var dark: Bool { scheme == .dark }
+  var healthyColor: Color { dark ? mint : Color(red: 0.05, green: 0.52, blue: 0.40) }
   var statusColor: Color {
-    snap.gate == "open" ? (dark ? mint : Color(red: 0.05, green: 0.52, blue: 0.40)) : .orange
+    if snap.thermal == "critical" { return .red }
+    return snap.gate == "open" ? healthyColor : .orange
   }
 
   var header: some View {
@@ -192,11 +194,8 @@ struct PopoverView: View {
         HStack(spacing: 6) {
           Circle().fill(statusColor).frame(width: 6, height: 6)
             .shadow(color: statusColor.opacity(0.55), radius: 3)
-          Text(
-            ["open": "Queue open", "paced": "Pacing jobs", "waiting": "Holding jobs"][snap.gate]
-              ?? snap.gate
-          )
-          .font(.system(size: 11.5, weight: .medium))
+          Text(snap.gateTitle)
+            .font(.system(size: 11.5, weight: .medium))
         }.padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(statusColor)
           .background(statusColor.opacity(dark ? 0.10 : 0.09), in: Capsule())
       }
@@ -205,6 +204,7 @@ struct PopoverView: View {
           Text(
             "\(snap.cores) cores · \(Int(snap.ram)) GB RAM · Load \(String(format:"%.1f",snap.load))"
           )
+          Text("Thermal state · \(snap.thermal.capitalized)")
           Text("\(snap.learned) learned patterns")
           Divider()
         }
@@ -229,10 +229,10 @@ struct PopoverView: View {
         Divider().opacity(0.6)
         HStack(spacing: 7) {
           Image(systemName: "memorychip").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(snap.pressure >= 4 ? .red : snap.pressure >= 2 ? .orange : statusColor)
+            .foregroundStyle(snap.pressure >= 4 ? .red : snap.pressure >= 2 ? .orange : healthyColor)
           Text(
             snap.pressure >= 4
-              ? "Critical pressure" : snap.pressure >= 2 ? "Elevated pressure" : "Normal pressure"
+              ? "Critical memory pressure" : snap.pressure >= 2 ? "Elevated memory pressure" : "Normal memory pressure"
           )
           .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
           Spacer()

@@ -39,6 +39,17 @@ import Foundation
     system.workers = system.others
     precondition(system.initialTab == 2)
     print("PASS saturated Mac with zero managed workers shows browser jobs and other CPU users")
+    precondition(s.gateTitle == "Queue open" && s.thermal == "unknown")
+    for (state, mode, title) in [
+      ("serious", "heat", "Thermal hold"), ("critical", "heat", "Critical heat"),
+      ("nominal", "lid", "Closed-lid hold"), ("fair", "cooling", "Cooling down")
+    ] {
+      let power = input.replacingOccurrences(of: "Admission open", with: "Admission waiting")
+        .replacingOccurrences(of: "Spacing 0.00s", with: "Spacing 0.00s   Thermal \(state)   Protection \(mode)")
+      let view = Snapshot(power)
+      precondition(view.gateTitle == title && view.thermal == state && view.pressure == 1)
+    }
+    print("PASS thermal, lid and cooldown menu states and compatibility with earlier reports")
     precondition(!Snapshot("offline").online)
     let original = Data("load 22 30\nswap 5 37\ncache 300\nwake 4.5\nsafety 240\nnice 10\n".utf8)
     var fields = Limits(original)!

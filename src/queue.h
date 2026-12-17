@@ -221,6 +221,8 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) != 0) {
     if (old && j->held)
       return true;
+    if (old && !old->held)
+      old->seen = false; /* Check for exit even if it raced the final usage read. */
     return false;
   }
   if (!old) {
@@ -300,8 +302,13 @@ static void collect(void) {
         if (!release(j))
           jobs[nj++] = *j;
         dirty = true;
-      } else if (!lookup(j->pid) || lookup(j->pid)->kp_proc.p_stat == SZOMB)
-        finish(j);
+      } else if (j->active && j->learnable) {
+        /* A worker can exit after the snapshot but before inspection.
+           Only count a missed live entry if its original process is gone. */
+        struct kinfo_proc *p = lookup(j->pid);
+        if (!p || p->kp_proc.p_stat == SZOMB || process_state(j->pid, j->birth) == GONE)
+          finish(j);
+      }
     }
   if (dirty || journalDirty)
     journal();
@@ -355,7 +362,9 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
     return m.cause;
   if (now - lastAdmission < m.pace)
     return PACE;
-  if (used + cost > m.budget && !(empty && m.level == 0 && used < cfg.cache))
+  bool first = empty && m.level == 0 && m.pressure == 1 && m.power.thermal == NOMINAL &&
+               used < cfg.cache && used < m.budget;
+  if (used + cost > m.budget && !first)
     return MEMORY;
   /* CPU forecasts only delay admission during contention, so productive
      saturation alone cannot close the queue. */
@@ -365,12 +374,21 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
   return READY;
 }
 #include "launch.h"
+/* Age can discount other jobs' speculative reservations only. Never waive
+   a hard gate, the head's own forecast, or the cost of anything resident. */
+static bool stale_reservations(const Job *j, Meter m, double resident, double extra) {
+  return j->held && !j->launch && j->delay == MEMORY && now - j->queued >= cfg.wait &&
+         now - lastAdmission >= 4 && m.power.thermal == NOMINAL && !m.power.lidSleep &&
+         m.level == 0 && m.pressure == 1 && m.cache >= cfg.cache && m.swap < cfg.lowSwap &&
+         m.lag < cfg.goodLag && m.load < cfg.lowLoad && resident + extra <= m.budget;
+}
 static void schedule(Meter m) {
   bool blocked = false, dirty = false;
-  double used = browserMem, cpu = browserCPU;
+  double used = browserMem, resident = browserMem, cpu = browserCPU;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
+    resident += j->mem;
     if (j->observing || !j->material) {
       used += j->mem;
       cpu += j->cpu;
@@ -435,14 +453,13 @@ static void schedule(Meter m) {
     Job *j = line[i];
     double extra = reserve(j) - (j->held ? j->mem : 0);
     double demand = fmax(j->cpu, j->estimateCPU);
-    bool safety = !blocked && (j->held || (j->launch && j->position)) &&
-                  now - j->queued >= cfg.wait && now - lastAdmission >= 4;
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? FIFO
-                          : delay_for(m, used, extra, cpu, demand, n == 0);
+                          : delay_for(m, used, extra, cpu, demand, n == 0 && !j->launch);
     if (j->launch && j->delay == READY && now - lastLaunch < OBSERVE)
       j->delay = PACE;
-    if (safety && !j->pending)
+    bool safety = stale_reservations(j, m, resident, extra);
+    if (safety)
       j->delay = READY;
     if (j->launch) {
       if (!notify_launch(j))
@@ -467,8 +484,10 @@ static void schedule(Meter m) {
       blocked = true;
       continue;
     }
-    if (safety)
+    if (safety) {
       expired++;
+      blocked = true;
+    }
     j->active = true;
     j->admitted = lastAdmission = now;
     admitted++;

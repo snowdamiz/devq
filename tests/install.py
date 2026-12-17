@@ -28,6 +28,8 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-") as tmp:
     before = {p.name: p.read_bytes() for p in state.iterdir()}
     preview = sp.check_output([cli, "preview"], env=dict(os.environ, HOME=str(home)), text=True)
     assert "Preview" in preview and "Patterns 0" in preview
+    assert any(f"Thermal {state}   Protection " in preview
+               for state in ("nominal", "fair", "serious", "critical"))
     assert sp.run(args, stdout=sp.PIPE, stderr=sp.PIPE).returncode != 0
     assert before == {p.name: p.read_bytes() for p in state.iterdir()}
     print("PASS staged install, private modes, fresh defaults, read-only preview, overwrite guard")

@@ -1,0 +1,133 @@
+"""Private controller and synthetic sensor readings. Never heat the host."""
+import csv
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import tempfile
+import time
+
+from cleanup import stop_fixture
+
+root = Path(__file__).resolve().parents[1]
+lab = root / 'build/devqd-lab'
+client = root / 'build/devqd'
+children = []
+
+
+def start(*args):
+    p = sp.Popen(args, cwd=state, start_new_session=True, text=True, stderr=sp.PIPE)
+    children.append(p)
+    return p
+
+
+def wait(check, timeout=8):
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            raise AssertionError((check.__code__.co_firstlineno, status(), queue()))
+        time.sleep(.05)
+
+
+def status():
+    return (state / 'status').read_text() if (state / 'status').exists() else ''
+
+
+def queue():
+    return json.loads(sp.check_output([client, 'client', state, 'why', '--json']))['workers']
+
+
+def meter(heat=0, lid=0, pressure=1, swap=0):
+    (state / 'next').write_text(f'2 {swap} 1 {pressure} 0.45 {heat} {lid}')
+    (state / 'next').replace(state / 'meter')
+
+
+def request():
+    return start(client, 'client', state, 'wait', 'browser')
+
+
+def waiting_for(p, reason, age=0):
+    return any(w['pid'] == p.pid and w['reason'] == reason and w['wait_seconds'] >= age
+               for w in queue())
+
+
+def stopped(p):
+    return sp.check_output(['ps', '-p', str(p.pid), '-o', 'stat='], text=True).strip().startswith('T')
+
+
+with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
+    state = Path(tmp).resolve()
+    worker = state / 'compiler'
+    shutil.copy2(root / 'build/worker', worker)
+    (state / 'profiles').write_text('compiler 1150 1\n')
+    policy = sp.check_output([lab, 'defaults'], text=True).replace('safety 240', 'safety 1')
+    (state / 'policy').write_text(policy)
+    previous = 'time,controller,interval,cpu,system,load,swap_io,swap_mib,wake_ms,pressure,active,' \
+               'waiting,oldest_s,queued,released,safety,admitted,budget_mib,charged_mib,head_mib,' \
+               'cache_mib,stress\n' + str(int(time.time())) + ',1,4,40' + ',0' * 18 + '\n'
+    (state / 'history.csv').write_text(previous)
+    try:
+        meter(pressure=4, swap=80)
+        daemon = start(lab, 'serve')
+        wait(lambda: 'Admission waiting' in status())
+        browser = request()
+        wait(lambda: waiting_for(browser, 'critical memory pressure', 1.3))
+        assert browser.poll() is None
+        meter(swap=80)
+        wait(lambda: waiting_for(browser, 'swap traffic'))
+        # A cooperative browser request creates no process hold journal.
+        assert not (state / 'held').exists() and not stopped(browser)
+        print('PASS expired browser request cannot override memory pressure or swap traffic')
+
+        meter(heat=2)
+        wait(lambda: waiting_for(browser, 'thermal pressure'))
+        second = start(worker, 'idle')
+        wait(lambda: waiting_for(second, 'earlier worker ahead', 1.3))
+        meter(heat=3)
+        wait(lambda: 'Thermal critical' in status())
+        assert browser.poll() is None and stopped(second)
+        assert [j['pid'] for j in queue()] == [browser.pid, second.pid]
+        assert 'Safety releases 0' in status()
+        wait(lambda: (state / 'history.previous.csv').exists())
+        assert (state / 'history.previous.csv').read_text() == previous
+        wait(lambda: any(int(r['thermal']) >= 2 for r in
+                         csv.DictReader((state / 'history.csv').read_text().splitlines())))
+        summary = sp.check_output(['/usr/bin/python3', root / 'history.py', '30'], cwd=state, text=True)
+        assert 'Power sampled' in summary and 'serious or critical heat' in summary
+        print('PASS mixed FIFO stays held during serious and critical heat, old history retained')
+
+        meter(lid=1)
+        wait(lambda: waiting_for(browser, 'closed-lid sleep'))
+        assert browser.poll() is None and stopped(second)
+        meter()
+        wait(lambda: waiting_for(browser, 'cooling down'))
+        assert stopped(second)
+        meter(heat=2)
+        wait(lambda: waiting_for(browser, 'thermal pressure'))
+        meter(pressure=4)
+        wait(lambda: waiting_for(browser, 'critical memory pressure'))
+        assert browser.poll() is None and stopped(second)
+        meter(heat=1)
+        assert browser.wait(timeout=5) == 0
+        wait(lambda: waiting_for(second, 'spacing out starts'))
+        wait(lambda: not stopped(second))
+        wait(lambda: not queue())
+        assert (state / 'held').read_text() == ''
+        print('PASS lid hold, interrupted cooling, independent pressure gate and paced FIFO recovery')
+
+        stop_fixture(second)
+        meter()
+        wait(lambda: 'Admission open' in status())
+        first = start(worker, 'idle')
+        wait(lambda: os.getpriority(os.PRIO_PROCESS, first.pid) == 10)
+        next_worker = start(worker, 'idle')
+        wait(lambda: waiting_for(next_worker, 'memory budget', 1.1))
+        assert stopped(next_worker)
+        wait(lambda: not stopped(next_worker))
+        wait(lambda: 'Safety releases 1' in status())
+        assert first.poll() is None and (state / 'held').read_text() == ''
+        print('PASS only a healthy Mac can discount a stale reservation for a held worker')
+    finally:
+        for p in reversed(children):
+            stop_fixture(p)

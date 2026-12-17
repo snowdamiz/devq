@@ -43,7 +43,15 @@ struct Snapshot {
   var cpu = 0.0, load = 0.0, swap = 0.0, swapUsed = 0.0, lag = 0.0, budget = 0.0
   var pressure = 0, learned = 0, cores = 0
   var ram = 0.0, jobCPU = 0.0, charged = 0.0
-  var gate = "offline"
+  var gate = "offline", thermal = "unknown", protection = "none"
+  var gateTitle: String {
+    switch protection {
+    case "heat": return thermal == "critical" ? "Critical heat" : "Thermal hold"
+    case "lid": return "Closed-lid hold"
+    case "cooling": return "Cooling down"
+    default: return ["open": "Queue open", "paced": "Pacing jobs", "waiting": "Holding jobs"][gate] ?? gate
+    }
+  }
   var workers = [Worker]()
   var waiting: [Worker] { workers.filter { $0.kind == "waiting" } }
   var running: [Worker] { workers.filter { ["running", "priority"].contains($0.kind) } }
@@ -80,6 +88,13 @@ struct Snapshot {
     pressure = Int(metrics[1].last!) ?? 0
     gate = String(metrics[2][1])
     budget = value(2, 4)
+    let admission = metrics[2]
+    if let i = admission.firstIndex(of: "Thermal"), i + 1 < admission.count {
+      thermal = String(admission[i + 1])
+    }
+    if let i = admission.firstIndex(of: "Protection"), i + 1 < admission.count {
+      protection = String(admission[i + 1])
+    }
     learned = Int(metrics[4][7]) ?? 0
     workers = lines.dropFirst(6).compactMap(Worker.init)
     let counts = metrics[4]

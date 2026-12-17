@@ -26,7 +26,13 @@ print(f"Last {minutes} min · {duration(rows)/60:.1f} min sampled · {len(rows)}
 print(f"Time with work waiting {duration(q):.0f}s · longest wait seen {max(x['oldest_s'] for x in rows):.1f}s")
 if q:
  print(f"CPU while waiting, median {statistics.median(r['cpu'] for r in q):.1f}% · budget too small for first job {duration([r for r in q if r['charged_mib']+r['head_mib']>r['budget_mib']]):.0f}s")
-print("Counters within continuous sample pairs")
+power = [r for r in rows if 'thermal' in r]
+if power:
+ hot = duration(r for r in power if r['thermal'] >= 2)
+ lid = duration(r for r in power if r['lid_sleep'])
+ cooling = duration(r for r in power if r['cooling'])
+ print(f"Power sampled {duration(power)/60:.1f} min · serious or critical heat {hot:.0f}s · closed-lid sleep {lid:.0f}s · cooling {cooling:.0f}s")
+print('Counters within continuous sample pairs')
 pairs=[(a,b) for a,b in zip(rows,rows[1:]) if b['controller']==a['controller'] and 0<b['time']-a['time']<=15]
 print('   '.join(f"{k} {sum(max(b[k]-a[k],0) for a,b in pairs):.0f}" for k in ['admitted','queued','released','safety']))
 print('Metric                 median      p95      max')
