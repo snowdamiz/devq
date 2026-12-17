@@ -49,7 +49,10 @@ struct Snapshot {
     case "heat": return thermal == "critical" ? "Critical heat" : "Thermal hold"
     case "lid": return "Closed-lid hold"
     case "cooling": return "Cooling down"
-    default: return ["open": "Queue open", "paced": "Pacing jobs", "waiting": "Holding jobs"][gate] ?? gate
+    default:
+      if waiting.first?.detail.hasSuffix("memory budget") == true { return "Memory limit" }
+      if gate == "open", !waiting.isEmpty { return "Pacing jobs" }
+      return ["open": "Queue open", "paced": "Pacing jobs", "waiting": "Holding jobs"][gate] ?? gate
     }
   }
   var workers = [Worker]()

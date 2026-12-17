@@ -74,7 +74,13 @@ Each browser request asks for one start. DevQ uses the average footprint and CPU
 
 For automated browsers launched by background jobs, DevQ groups the browser and its helpers in one row with the launcher PID. It charges each process once using its current CPU and memory footprint. Browser processes stay free to run while their combined cost can delay new workers. Personal browser windows stay outside the job budget. Detached services such as macOS Metal compilation contribute to Other because their ownership cannot be established from the process tree.
 
-The initial budget is physical RAM less wired memory and a reserve. DevQ charges current worker footprints including held jobs. New jobs can reserve an estimated peak. The estimate falls toward actual use as a run progresses. Predictions of CPU demand affect spacing during contention. Existing work and session-like processes count only at actual usage. System-wide readings reflect pressure from apps and other accounts even when DevQ cannot control their processes.
+The initial budget is physical RAM less wired memory and a reserve. DevQ counts the full footprint of held jobs. New jobs can reserve an estimated peak. The estimate falls toward actual use as a run progresses. Predictions of CPU demand affect spacing during contention. System-wide readings reflect pressure from apps and other accounts even when DevQ cannot control their processes.
+
+An idle parent can be waiting for a child in the queue. Counting its compressed memory at full size can block both. After four quiet seconds, DevQ estimates the physical cost of nonresident memory for observed workers and automated browsers using the Mac’s current compression ratio. The reduction cannot exceed system-wide compression savings. Individual rows still show full footprints. The CLI reports the estimate separately, and **Charged** and history reflect the adjusted total.
+
+DevQ rechecks the Mac between queued starts. With spare CPU it can resume a worker on each scan. At 95% CPU or above it spaces queued starts at least 1.5 seconds apart.
+
+When a job fits only because of this estimate, DevQ starts one job in FIFO order and measures the result before starting another. It waits at least 1.5 seconds between these starts, or four seconds under a memory warning or at fair temperature. It requires spare CPU, adequate cache, low swap traffic and responsive scheduling. At fair temperature it also requires CPU below 65%, swap traffic below half the low threshold and enough cache for the job and the entire reserve. Under a memory warning, the full forecast must leave at least half the configured cache reserve available. DevQ still reduces the budget for a cache shortfall and restores the full charge when activity or pressure rises. A **Memory limit** badge means the first job still cannot fit.
 
 ## Protections and limits
 

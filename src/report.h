@@ -29,7 +29,7 @@ static void other_activity(FILE *out) {
       continue;
 #endif
     Other entry = {.pid = pid};
-    if (!measure_process(pid, &entry.cpu, &entry.mem) || entry.cpu < .1)
+    if (!measure_process(pid, &entry.cpu, &entry.mem, NULL) || entry.cpu < .1)
       continue;
     for (unsigned k = 0; k < COUNT(top); k++) {
       if (entry.cpu > top[k].cpu) {
@@ -102,19 +102,32 @@ static void status(FILE *out, Meter m) {
           "CPU %.1f%%   Load %.2f   Swap I/O %.1f MiB/s   Swap used %.1f GiB   Wake delay %.1f ms  "
           " VM pressure %d\n",
           m.cpu * 100, m.load, m.swap, m.usedSwap / 1024, m.lag, m.pressure);
+  bool memory = waiting && line[0]->delay == MEMORY;
+  bool pacedHead = waiting && line[0]->delay == PACE;
+  double spacing = m.pace;
+  if (pacedHead) {
+    Job *head = line[0];
+    double extra = reserve(head) - (head->held ? head->mem : 0);
+    if (coldCredit > 0 && charged + extra > m.budget && charged - coldCredit + extra <= m.budget)
+      spacing = fmax(spacing, observation_spacing(m));
+    else if (head->launch && now - lastLaunch < OBSERVE)
+      spacing = fmax(spacing, OBSERVE);
+    else
+      spacing = fmax(spacing, backlog_spacing(m));
+  }
   fprintf(out, "Admission %s   Estimated budget %.1f GiB   Spacing %.2fs"
                "   Thermal %s   Protection %s\n",
-          m.level >= 1 ? "waiting" : m.pace > 0 ? "paced" : "open",
-          m.budget / 1024, m.pace, thermalNames[m.power.thermal], protection(m));
+          (m.level >= 1 || memory) ? "waiting" : spacing > 0 ? "paced" : waiting ? "waiting" : "open",
+          m.budget / 1024, spacing, thermalNames[m.power.thermal], protection(m));
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu\n",
           active, waiting, bg, queued, released, expired);
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
-          "hints %d   Jobs %.1f%%   Other %.1f%%   Charged %.1f GiB\n",
+          "hints %d   Jobs %.1f%%   Other %.1f%%   Charged %.1f GiB   Compression estimate %.1f GiB\n",
           watch, light, guard + nBrowsers, nPatterns, learnedRuns, nHints,
-          100 * jobShare, 100 * (m.cpu - jobShare), charged / 1024);
+          100 * jobShare, 100 * (m.cpu - jobShare), (charged - coldCredit) / 1024, coldCredit / 1024);
   fprintf(out, "  PID  State       CPU cores    MiB  Prediction        Executable\n");
   for (int i = 0; i < nBrowsers; i++) {
     BrowserTree *b = browsers + i;
@@ -207,7 +220,7 @@ static void record_metrics(Meter m) {
           "%.0f,%.3f,%d,%d,%d\n",
           (long long)time(NULL), getpid(), elapsed, 100 * (sum - idle) / sum, 100 * system / sum,
           m.load, m.swap, m.usedSwap, m.lag, m.pressure, active, waiting, oldest, queued, released,
-          expired, admitted, m.budget, used, head, m.cache, m.level, m.power.thermal,
+          expired, admitted, m.budget, used - coldCredit, head, m.cache, m.level, m.power.thermal,
           m.power.lidSleep, m.cause == COOLING);
   fclose(f);
 }

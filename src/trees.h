@@ -8,18 +8,31 @@ typedef struct {
 } BrowserTree;
 static BrowserTree browsers[MAXJ];
 static int nBrowsers;
-static double browserMem, browserCPU;
+static double browserMem, browserCPU, browserCold;
 static unsigned short treeOf[COUNT(pidmap)];
 
 typedef struct {
   uint64_t start;
-  double last, seconds, cpu;
+  double last, seconds, cpu, quietSince;
 } UsageSample;
 static UsageSample usage[COUNT(pidmap)];
 
+/* A footprint can include pages that are compressed or swapped out. Only
+   consider the nonresident portion after a full quiet measurement window.
+   Activity, gaps, a new process or a missing resident reading reset it. */
+static double cold_pages(double *since, double dt, double work, double footprint, double rss) {
+  if (dt <= 0 || dt >= 2 || work < 0 || work >= .01 * dt || rss <= 0 || rss >= footprint) {
+    *since = 0;
+    return 0;
+  }
+  if (!*since)
+    *since = now - dt;
+  return now - *since >= 4 ? footprint - rss : 0;
+}
+
 /* Per-process deltas keep the work of a departing helper from cancelling
    the CPU time of its siblings, and prevent PID reuse from creating spikes. */
-static bool measure_process(pid_t pid, double *cpu, double *mem) {
+static bool measure_process(pid_t pid, double *cpu, double *mem, double *cold) {
   struct rusage_info_v2 r = {0};
   if ((unsigned)pid >= COUNT(usage) ||
       proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) || !r.ri_proc_start_abstime)
@@ -31,6 +44,11 @@ static bool measure_process(pid_t pid, double *cpu, double *mem) {
     s->cpu = 0;
   else
     s->cpu += (1 - exp(-dt / .65)) * (fmin(cores, (seconds - s->seconds) / dt) - s->cpu);
+  if (cold)
+    *cold = cold_pages(&s->quietSince, s->start == r.ri_proc_start_abstime ? dt : 0,
+                       seconds - s->seconds, r.ri_phys_footprint / MIB, r.ri_resident_size / MIB);
+  else
+    s->quietSince = 0;
   s->seconds = seconds;
   s->start = r.ri_proc_start_abstime;
   s->last = now;
@@ -50,7 +68,7 @@ static bool browser_candidate(const char *name) {
 
 static void collect_browsers(void) {
   nBrowsers = 0;
-  browserMem = browserCPU = 0;
+  browserMem = browserCPU = browserCold = 0;
   memset(treeOf, 0, sizeof(treeOf));
   for (unsigned i = 0; i < count && nBrowsers < MAXJ; i++) {
     struct kinfo_proc *p = procs + i;
@@ -101,9 +119,10 @@ static void collect_browsers(void) {
     }
     if (!treeOf[pid])
       continue;
-    double cpu, mem;
-    if (!measure_process(pid, &cpu, &mem))
+    double cpu, mem, cold;
+    if (!measure_process(pid, &cpu, &mem, &cold))
       continue;
+    browserCold += cold;
     BrowserTree *tree = browsers + treeOf[pid] - 1;
     tree->members++;
     tree->cpu += cpu;

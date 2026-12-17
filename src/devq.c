@@ -70,7 +70,7 @@ typedef struct {
 } Config;
 typedef struct {
   double load, swap, lag, ram, wired, cache, usedSwap, level, pace, budget;
-  double cpu, system;
+  double cpu, system, compressed, uncompressed;
   int pressure;
   Power power;
   enum Delay cause;
@@ -86,7 +86,7 @@ typedef struct {
   uint64_t birth, image, key, instance;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
-  double estimateMem, estimateCPU;
+  double estimateMem, estimateCPU, quietSince, cold;
   enum Delay delay;
   int position;
   uint64_t ticket;

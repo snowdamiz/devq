@@ -181,7 +181,7 @@ struct PopoverView: View {
   var healthyColor: Color { dark ? mint : Color(red: 0.05, green: 0.52, blue: 0.40) }
   var statusColor: Color {
     if snap.thermal == "critical" { return .red }
-    return snap.gate == "open" ? healthyColor : .orange
+    return snap.gate == "open" && snap.waiting.isEmpty ? healthyColor : .orange
   }
 
   var header: some View {

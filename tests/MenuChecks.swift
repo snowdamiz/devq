@@ -20,6 +20,9 @@ import Foundation
     precondition(
       s.waiting[0].name == "Example worker" && s.waiting[0].detail.contains("memory budget"))
     precondition(s.initialTab == 1 && s.jobs.count == 2)
+    precondition(s.gateTitle == "Memory limit")
+    precondition(Snapshot(input.replacingOccurrences(of: "memory budget", with: "spacing out starts")).gateTitle == "Pacing jobs")
+    print("PASS a blocked FIFO head cannot display Queue open")
     let browser = Snapshot("""
       DevQ 2  [100 1234 123.1]  2026-01-01 12:34:00 UTC   8 CPUs, 16.0 GiB RAM
       CPU 100.0%   Load 13.00   Swap I/O 0.2 MiB/s   Swap used 1.9 GiB   Wake delay 2.8 ms   VM pressure 1
@@ -39,7 +42,9 @@ import Foundation
     system.workers = system.others
     precondition(system.initialTab == 2)
     print("PASS saturated Mac with zero managed workers shows browser jobs and other CPU users")
-    precondition(s.gateTitle == "Queue open" && s.thermal == "unknown")
+    var emptyQueue = s
+    emptyQueue.workers = s.running
+    precondition(emptyQueue.gateTitle == "Queue open" && s.thermal == "unknown")
     for (state, mode, title) in [
       ("serious", "heat", "Thermal hold"), ("critical", "heat", "Critical heat"),
       ("nominal", "lid", "Closed-lid hold"), ("fair", "cooling", "Cooling down")

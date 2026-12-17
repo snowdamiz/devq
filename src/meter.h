@@ -82,6 +82,10 @@ static Meter measure(double lag) {
   if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &cnt) == KERN_SUCCESS) {
     double scale = vm_page_size / MIB;
     m.wired = v.wire_count * scale;
+#ifndef LAB
+    m.compressed = v.compressor_page_count * scale;
+    m.uncompressed = v.total_uncompressed_pages_in_compressor * scale;
+#endif
     m.cache = (v.external_page_count + (double)v.free_count) * scale;
     uint64_t total = v.swapins + v.swapouts;
     if (valid && total >= io)

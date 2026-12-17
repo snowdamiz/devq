@@ -158,6 +158,143 @@ static void test_exit_after_snapshot(void) {
   puts("PASS learning retained for a worker that exits between snapshot and inspection");
 }
 
+static void test_compression(void) {
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 100;
+  double start = 0;
+  for (int i = 0; i < 3; i++, now++)
+    assert(cold_pages(&start, 1, 0, 15000, 100) == 0);
+  assert(cold_pages(&start, 1, 0, 15000, 100) == 14900);
+  assert(cold_pages(&start, 1, .02, 15000, 100) == 0 && start == 0);
+  assert(cold_pages(&start, 1, 0, 15000, 0) == 0 && start == 0);
+  assert(cold_pages(&start, 1, 0, 100, 120) == 0 && start == 0);
+  assert(cold_pages(&start, 4, 0, 15000, 100) == 0 && start == 0);
+  Meter m = {.pressure = 2, .cache = 8000, .budget = 35000, .cpu = .18, .load = 5,
+             .swap = .3, .lag = 3, .compressed = 19000, .uncompressed = 35000};
+  double credit = compression_credit(m, 14900);
+  assert(credit > 6500 && credit < 7000);
+  assert(fabs(compression_credit(m, 60000) - 16000) < .001);
+  lastAdmission = 0;
+  /* The old calculation blocked even a worker with no incremental charge. */
+  assert(delay_for(m, 39000, 0, 0, 1, false) == MEMORY);
+  assert(capacity(m, 39000, 0, 0, 1, false, credit) == READY);
+  assert(capacity(m, 39000, 2400, 0, 1, false, credit) == READY);
+  assert(capacity(m, 39000, 3000, 0, 1, false, credit) == MEMORY);
+  for (int i = 0; i < 12; i++) {
+    Meter v = m;
+    switch (i) {
+    case 0: v.pressure = 4; break;
+    case 1: v.swap = cfg.lowSwap; break;
+    case 2: v.lag = cfg.goodLag; break;
+    case 3: v.load = cfg.lowLoad; break;
+    case 4: v.cache = cfg.cache - 1; break;
+    case 5: v.power.thermal = SERIOUS; break;
+    case 6: v.power.lidSleep = true; break;
+    case 7: v.cpu = .96; break;
+    case 8: v.level = 1; break;
+    case 9: v.uncompressed = v.compressed; break;
+    case 10: v.pressure = 0; break;
+    case 11: v.compressed = 0; break;
+    }
+    assert(compression_credit(v, 14900) == 0);
+  }
+  Job held = {.held = true}, fresh = {0};
+  lastAdmission = now;
+  assert(pace_waiter(&held, m, READY) == PACE);
+  assert(pace_waiter(&fresh, m, READY) == READY);
+  assert(pace_waiter(&held, m, MEMORY) == MEMORY);
+  assert(pace_waiter(&held, m, FIFO) == FIFO);
+  lastAdmission = now - .21;
+  assert(pace_waiter(&held, m, READY) == READY);
+  Meter full = m;
+  full.cpu = 1;
+  assert(pace_waiter(&held, full, READY) == PACE);
+  lastAdmission = now - OBSERVE;
+  assert(pace_waiter(&held, full, READY) == READY);
+  puts("PASS queued starts recheck capacity between jobs and slow down at saturation");
+
+  Meter fair = m;
+  fair.power.thermal = FAIR;
+  fair.pressure = 1;
+  fair.cache = 12584;
+  double until = 0;
+  apply_power(&fair, &until);
+  double savings = compression_credit(fair, 14900);
+  assert(savings == credit);
+  lastAdmission = now - 2;
+  assert(capacity(fair, 38260, 2408, 0, 1, false, savings) == PACE);
+  lastAdmission = now - 4;
+  assert(capacity(fair, 38260, 2408, 0, 1, false, savings) == READY);
+  fair.cache = cfg.cache + 2407;
+  assert(capacity(fair, 38260, 2408, 0, 1, false, savings) == MEMORY);
+  fair.cpu = .65;
+  assert(compression_credit(fair, 14900) == 0);
+  fair.cpu = .18;
+  fair.swap = cfg.lowSwap / 2;
+  assert(compression_credit(fair, 14900) == 0);
+  lastAdmission = 0;
+  puts("PASS fair temperature requires idle CPU, the full reserve, low paging and a four-second gap");
+
+  Meter mild = m;
+  mild.ram = ramMiB;
+  mild.wired = 7300;
+  mild.cache = 5300;
+  setlevel(&mild);
+  assert(mild.cause == CACHE && mild.level > 0 && mild.budget < m.budget);
+  double adjusted = compression_credit(mild, 22000);
+  assert(adjusted > 9000);
+  assert(capacity(mild, 41600, 1700, 0, 1, false, adjusted) == READY);
+  assert(capacity(mild, 40000, 3000, 0, 1, false, adjusted) == MEMORY);
+  mild.swap = cfg.lowSwap / 2;
+  setlevel(&mild);
+  assert(compression_credit(mild, 22000) == 0);
+  mild.swap = 0;
+  mild.cache = cfg.cache / 2 - 1;
+  setlevel(&mild);
+  assert(compression_credit(mild, 22000) == 0);
+  puts("PASS cold footprint accounting, activity resets, forecast limits and pressure gates");
+
+  /* Exercise the real FIFO scheduler and browser replies with a sleeping
+     parent whose footprint exceeds the budget. No live workers are signaled. */
+  int fd[2][2];
+  struct proc_bsdinfo b;
+  assert(info(getpid(), &b));
+  for (int i = 0; i < 2; i++) {
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd[i]));
+    assert(!fcntl(fd[i][0], F_SETFL, O_NONBLOCK));
+    assert(!fcntl(fd[i][1], F_SETFL, O_NONBLOCK));
+    launches[i] = (Job){.pid = getpid(), .birth = birthof(&b), .launch = true,
+                        .stream = fd[i][0], .queued = now};
+  }
+  nLaunches = 2;
+  jobs[0] = (Job){.guarded = true, .priority = true, .material = true,
+                  .active = true, .mem = 39000};
+  nj = 1;
+  unsigned char message;
+  schedule(m);
+  assert(nWaiting == 2 && line[0]->delay == MEMORY && line[1]->delay == FIFO);
+  assert(read(fd[0][1], &message, 1) == 1 && message == MEMORY);
+  assert(read(fd[1][1], &message, 1) == 1 && message == FIFO);
+  jobs[0].cold = 14900;
+  now += 4;
+  schedule(m);
+  assert(read(fd[0][1], &message, 1) == 1 && message == READY);
+  assert(nWaiting == 1 && line[0]->stream == fd[1][0]);
+  assert(read(fd[1][1], &message, 1) == 1 && message == PACE);
+  now += 2;
+  schedule(m);
+  assert(nWaiting == 1 && read(fd[1][1], &message, 1) == 1 && message == PACE);
+  now += 2;
+  schedule(m);
+  assert(nWaiting == 0 && read(fd[1][1], &message, 1) == 1 && message == READY);
+  close(fd[0][1]);
+  close(fd[1][1]);
+  nj = nLaunches = 0;
+  puts("PASS FIFO launches recover one at a time while a sleeping parent remains alive");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -223,6 +360,7 @@ int main(void) {
   assert(pattern(42)->runs == 3);
   test_protection();
   test_exit_after_snapshot();
+  test_compression();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

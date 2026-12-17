@@ -239,6 +239,8 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->peakCPU = fmax(j->peakCPU, j->cpu);
   }
   j->mem = r.ri_phys_footprint / MIB;
+  j->cold = cold_pages(&j->quietSince, j->held ? 0 : dt, seconds - j->consumed, j->mem,
+                       r.ri_resident_size / MIB);
   j->peakMem = fmax(j->peakMem, j->mem);
   j->consumed = seconds;
   j->last = now;
@@ -382,13 +384,67 @@ static bool stale_reservations(const Job *j, Meter m, double resident, double ex
          m.level == 0 && m.pressure == 1 && m.cache >= cfg.cache && m.swap < cfg.lowSwap &&
          m.lag < cfg.goodLag && m.load < cfg.lowLoad && resident + extra <= m.budget;
 }
+/* Sleeping parents can wait on queued children. Estimate their physical
+   cost using the system compression ratio, capped by actual savings across
+   the Mac. Never subtract a reservation, a waiter's pages or a hot task.
+   Only use this estimate with spare CPU and stable resource readings. */
+static double coldCredit;
+static double compression_credit(Meter m, double cold) {
+  /* A small cache shortfall already reduces the budget in setlevel.
+     Keep that reduction and the pacing instead of counting it twice. */
+  bool cacheOnly = m.pressure == 2 && m.cause == CACHE && m.level < 1 &&
+                   m.cache >= cfg.cache / 2 && m.swap < cfg.lowSwap / 2;
+  /* Fair temperature paces starts. Only use the estimate there with
+     low CPU demand, little paging and room for the entire reserve. */
+  bool cool = m.power.thermal == NOMINAL ||
+              (m.power.thermal == FAIR && m.cpu < .65 && m.swap < cfg.lowSwap / 2 &&
+               m.cache >= cfg.cache);
+  if (m.uncompressed <= m.compressed || m.compressed <= 0 || cold <= 0 ||
+      (m.pressure != 1 && m.pressure != 2) ||
+      (!cacheOnly && (m.level != 0 || m.cache < cfg.cache)) ||
+      !cool || m.power.lidSleep || m.swap >= cfg.lowSwap ||
+      m.lag >= cfg.goodLag || m.load >= cfg.lowLoad || m.cpu >= .95)
+    return 0;
+  return fmin(cold, m.uncompressed) * (1 - m.compressed / m.uncompressed);
+}
+static double observation_spacing(Meter m) {
+  return (m.pressure == 2 || m.power.thermal == FAIR) ? 4 : OBSERVE;
+}
+static enum Delay capacity(Meter m, double used, double cost, double cpu, double demand,
+                           bool empty, double credit) {
+  enum Delay delay = delay_for(m, used, cost, cpu, demand, empty);
+  if (delay != MEMORY || credit <= 0 || used - credit + cost > m.budget ||
+      (m.power.thermal == FAIR && cost + cfg.cache > m.cache) ||
+      (m.pressure == 2 && cost + cfg.cache / 2 > m.cache))
+    return delay;
+  /* Admit only the FIFO head, then observe the actual cost before another
+     start. Use the full smoothing window under a VM warning or fair heat. */
+  return now - lastAdmission < observation_spacing(m) ? PACE : READY;
+}
+/* Recheck the Mac between releases instead of draining a backlog from a
+   single snapshot. Near saturation give a resumed job time to ramp up. */
+static double backlog_spacing(Meter m) {
+  return m.cpu >= .95 ? OBSERVE : .2;
+}
+static enum Delay pace_waiter(const Job *j, Meter m, enum Delay delay) {
+  if (delay != READY)
+    return delay;
+  if (j->launch && now - lastLaunch < OBSERVE)
+    return PACE;
+  if ((j->held || j->position) && now - lastAdmission < backlog_spacing(m))
+    return PACE;
+  return READY;
+}
 static void schedule(Meter m) {
   bool blocked = false, dirty = false;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
+  double cold = browserCold;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     resident += j->mem;
+    if (!j->held && (j->guarded || j->priorityOnly || j->child))
+      cold += j->cold;
     if (j->observing || !j->material) {
       used += j->mem;
       cpu += j->cpu;
@@ -414,6 +470,7 @@ static void schedule(Meter m) {
       priority(j);
     }
   }
+  coldCredit = compression_credit(m, cold);
   /* One admission order across both types of work. The first eligible scan
      assigns a ticket. Workers discovered together are already in birth order.
      Observation time before joining never moves a worker ahead of a waiter. */
@@ -455,9 +512,8 @@ static void schedule(Meter m) {
     double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? FIFO
-                          : delay_for(m, used, extra, cpu, demand, n == 0 && !j->launch);
-    if (j->launch && j->delay == READY && now - lastLaunch < OBSERVE)
-      j->delay = PACE;
+                          : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, coldCredit);
+    j->delay = pace_waiter(j, m, j->delay);
     bool safety = stale_reservations(j, m, resident, extra);
     if (safety)
       j->delay = READY;
