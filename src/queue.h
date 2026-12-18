@@ -142,6 +142,7 @@ static bool park(Job *j) {
     return false;
   }
   queued++;
+  if (j->rolePromoted) jevQueued++;
   return true;
 }
 static void priority(Job *j) {
@@ -418,6 +419,7 @@ static void collect(void) {
       j->eligible = false;
       j->learnable = false;
     }
+    jev_protect(j);
   }
   qsort(jobs, nj, sizeof(Job), cmp);
 }

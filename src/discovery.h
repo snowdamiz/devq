@@ -218,19 +218,43 @@ static const char *script_label(const char *path) {
     return "project-script";
   return "script";
 }
+// Only the entry point of a recognized interpreter can provide this
+// additional context. Never inspect script arguments or an option's value.
+static const char *runtime_path(int ac, char **av) {
+  if (ac < 2 || !IS(base(av[0]), "node", "bun", "bun.native", "python", "python3",
+                    "ruby", "deno", "tsx")) return NULL;
+  int i = EQ(av[1], "run") ? 2 : 1;
+  while (i < ac && IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u"))
+    i++;
+  return i < ac && av[i][0] != '-' ? av[i] : NULL;
+}
+static const char *entry_label(const char *path) {
+  if (!path) return "unknown";
+  const char *name = base(path);
+  if (HAS(path, "node_modules/vitest/") || HAS(path, "node_modules/jest/") ||
+      HAS(path, "node_modules/@jest/") || HAS(path, "/site-packages/pytest/")) return "test-runner";
+  if (HAS(path, "node_modules/typescript/") || HAS(path, "node_modules/tsgo/"))
+    return IS(name, "tsserver.js", "tsserver") ? "language-service" : "type-checker";
+  if (HAS(path, "node_modules/eslint/") || HAS(path, "node_modules/prettier/")) return "code-quality";
+  if (HAS(path, "node_modules/vite/") || HAS(path, "node_modules/webpack/") ||
+      HAS(path, "node_modules/esbuild/") || HAS(path, "node_modules/rollup/")) return "bundler";
+  if (HAS(path, "node_modules/tinypool/") || HAS(path, "node_modules/piscina/") ||
+      HAS(path, "node_modules/jest-worker/")) return "worker-pool";
+  if (HAS(path, "node_modules/playwright") || HAS(path, "node_modules/puppeteer"))
+    return "browser-tool";
+  if (HAS(path, "node_modules/tsx/") || HAS(path, "node_modules/ts-node/")) return "script-runner";
+  if (HAS(path, "/bin/") || !strncmp(path, "bin/", 4)) return "command";
+  if (HAS(path, "/dist/") || HAS(path, "/out/")) return "compiled-script";
+  if (HAS(path, "/tests/") || !strncmp(path, "tests/", 6)) return "test-suite";
+  return "unknown";
+}
 static const char *operation(int ac, char **av) {
   if (ac < 2)
     return "unknown";
-  // Look only at a runtime entry point. Never search arbitrary option
-  // values, inline code, or arguments passed to the script.
-  if (IS(base(av[0]), "node", "bun", "bun.native", "python", "python3", "ruby", "deno", "tsx")) {
-    int i = EQ(av[1], "run") ? 2 : 1;
-    while (i < ac && IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u"))
-      i++;
-    if (i < ac && av[i][0] != '-') {
-      const char *label = script_label(av[i]);
-      if (label) return label;
-    }
+  const char *path = runtime_path(ac, av);
+  if (path) {
+    const char *label = script_label(path);
+    if (label) return label;
   }
   static const char *const verbs[] = {"build", "test", "check", "compile", "lint", "install",
                                       "fetch", "clone", "run", "bundle", "typecheck", "format", "link"};
@@ -295,6 +319,7 @@ static bool identify(Job *j, const char *path, bool browser) {
     uint64_t shape = signature(j->exe, ac, av);
     j->key = local_key(j->pid, shape);
     j->operation = operation(ac, av);
+    j->entry = entry_label(runtime_path(ac, av));
     j->completeArgs = complete;
     j->origin = HAS(path, "/node_modules/") || HAS(path, "/.venv/") ||
                         HAS(path, "/target/debug/") || HAS(path, "/target/release/") ||

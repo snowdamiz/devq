@@ -18,18 +18,23 @@ private final class Fake {
 struct JevChecks {
   static func main() async throws {
     let id = "123456789abcdef0"
-    let sample = "123456789abcdef0 bun run agent agent project children"
+    let sample = "123456789abcdef0 bun run agent agent project children runtime unknown"
     let (_, state) = JevState.parse(Substring(sample))!
     for op in ["test-script", "build-script", "lint-script", "automation-script", "project-script", "dependency-script"] {
-      let line = "\(id) node \(op) runtime wrapper standalone leaf"
+      let line = "\(id) node \(op) runtime runner standalone leaf other unknown"
       precondition(JevState.parse(Substring(line))?.1.operation == op)
     }
-    for line in ["\(id) private run agent agent project children", "\(id) bun project-name agent agent project children",
-                 "\(id) bun run agent agent /private/path leaf", "\(id) bun run agent agent project children extra"] {
+    for line in ["\(id) private run agent agent project children runtime unknown", "\(id) bun project-name agent agent project children runtime unknown",
+                 "\(id) bun run agent agent /private/path leaf other unknown", "\(id) bun run agent agent project children runtime unknown extra"] {
       precondition(JevState.parse(Substring(line)) == nil)
     }
+    for injected in ["\(id) node script runtime runner package leaf private unknown",
+                     "\(id) node script runtime runner package leaf other /secret",
+                     "\(id) node script runtime wrapper package leaf other unknown"] {
+      precondition(JevState.parse(Substring(injected)) == nil)
+    }
     let unsafe = JevState(tool: "private", operation: "run", parent: "agent", launch: "agent",
-                          origin: "project", behavior: "leaf")
+                          origin: "project", behavior: "leaf", ancestor: "other", entry: "unknown")
     precondition((try? JevAPI.request(unsafe, key: "fixture-value")) == nil)
     let r = try JevAPI.request(state, key: "fixture-value")
     precondition(r.url?.absoluteString == "https://api.typesafe.ai/v1/systemone")
@@ -41,7 +46,7 @@ struct JevChecks {
     }
     let json = try JSONSerialization.jsonObject(with: r.httpBody!) as! [String: Any]
     let publicState = json["state"] as! [String: Any]
-    precondition(Set(publicState.keys) == ["tool", "operation", "parent", "launch", "origin", "behavior"])
+    precondition(Set(publicState.keys) == ["tool", "operation", "parent", "launch", "origin", "behavior", "ancestor", "entry"])
     let questions = json["questions"] as! [String: [String: Any]]
     precondition(questions["purpose"]?["type"] as? String == "choice")
     precondition((try? JevAPI.request(state, key: "bad\nkey")) == nil)
@@ -82,15 +87,15 @@ struct JevChecks {
     mock.failure = nil
     status = await worker.connect("fixture-value")
     precondition(status.enabled && mock.saved != nil && status.known == 0)
-    try Data("\(sample)\n\(sample)\n2222222222222222 other unknown shell shell standalone leaf\n".utf8)
-      .write(to: file("jev-purpose-inbox"))
+    try Data("\(sample)\n\(sample)\n2222222222222222 other unknown shell shell standalone leaf builder unknown\n".utf8)
+      .write(to: file("jev-inbox-v3"))
     status = await worker.tick(now: t)
     precondition(mock.requests.last == state && status.known == 1 && status.pending == 1)
     status = await worker.tick(now: t + 1)
-    precondition(status.known == 2 && status.development == 1 && status.pending == 0)
-    let roles = try String(contentsOf: file("jev-roles"))
-    precondition(roles == "\(id) b \(t + 30 * 86400)\n")
-    let cache = try String(contentsOf: file("jev-purpose-v2.json"))
+    precondition(status.known == 2 && status.development == 2 && status.tentative == 1 && status.uncertain == 0 && status.pending == 0)
+    let roles = try String(contentsOf: file("jev-roles-v3"))
+    precondition(roles == "\(id) b 950 \(t + 30 * 86400)\n")
+    let cache = try String(contentsOf: file("jev-purpose-v3.json"))
     precondition(!cache.contains("fixture-value") && !cache.contains("bun"))
     print("PASS opt-in, fresh Jev history, deduplication, quiet low confidence and private cache")
     let next = mock.worker(dir)
@@ -110,14 +115,14 @@ struct JevChecks {
     let count = mock.requests.count
     _ = await next.tick()
     precondition(!status.enabled && mock.saved == nil && mock.requests.count == count)
-    for name in ["enabled", "purpose-inbox", "roles", "apply-v2"] {
+    for name in ["enabled", "inbox-v3", "roles-v3", "apply-v3"] {
       precondition(!FileManager.default.fileExists(atPath: file("jev-" + name).path))
     }
     print("PASS restart deduplication, cache expiry, 429 backoff, recovery and disconnect")
     var capped = JevBook()
     capped.refresh(t)
     capped.attempts = JevBook.dailyLimit
-    try JSONEncoder().encode(capped).write(to: file("jev-purpose-v2.json"))
+    try JSONEncoder().encode(capped).write(to: file("jev-purpose-v3.json"))
     let paused = mock.worker(dir)
     let blocked = await paused.connect("fixture-value")
     precondition(!blocked.enabled && mock.requests.count == count && blocked.message == JevError.limit.rawValue)
@@ -127,13 +132,13 @@ struct JevChecks {
 
     let queueDir = dir.appendingPathComponent("backlog")
     try FileManager.default.createDirectory(at: queueDir, withIntermediateDirectories: false)
-    let feed = queueDir.appendingPathComponent("jev-purpose-inbox")
+    let feed = queueDir.appendingPathComponent("jev-inbox-v3")
     let backlog = Fake()
     let learning = backlog.worker(queueDir)
     _ = await learning.connect("fixture-value")
     func writeFeed(_ tools: [String]) throws {
       let lines = tools.enumerated().map { index, tool in
-        "\(String(format: "%016x", index + 10)) \(tool) unknown shell shell standalone leaf"
+        "\(String(format: "%016x", index + 10)) \(tool) unknown shell shell standalone leaf builder unknown"
       }
       try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: feed, options: .atomic)
     }
@@ -142,7 +147,7 @@ struct JevChecks {
     precondition(status.known == 1 && backlog.requests.last?.tool == "node")
     let fresh = ["bun", "bun", "bun", "rustc", "clang", "tsgo"]
     let freshRows = fresh.enumerated().map { index, tool in
-      "\(String(format: "%016x", index + 50)) \(tool) unknown shell shell standalone leaf"
+      "\(String(format: "%016x", index + 50)) \(tool) unknown shell shell standalone leaf builder unknown"
     }
     try Data(freshRows.joined(separator: "\n").utf8).write(to: feed, options: .atomic)
     status = await learning.tick(now: t + 1)
@@ -166,46 +171,87 @@ struct JevChecks {
     let scores: [(JevKind, Double, String?)] = [
       (.build, 0.85, "b"), (.worker, 0.99, "w"), (.browser, 1, "a"), (.session, 1, "i"),
       (.personal, 1, "p"), (.server, 1, "s"), (.system, 1, "o"), (.uncertain, 1, nil),
-      (.build, 0.84, nil), (.server, 0.7, nil)
+      (.build, 0.84, "b"), (.server, 0.7, "s")
     ]
     for (index, value) in scores.enumerated() {
       let entry = JevBook.Entry(kind: value.0, confidence: value.1, expires: t + 500)
       precondition(entry.role == value.2)
       cached.entries[String(format: "%016x", index + 1)] = entry
     }
-    try FileManager.default.removeItem(at: file("jev-purpose-v2.json"))
+    try FileManager.default.removeItem(at: file("jev-purpose-v3.json"))
     let old = """
     {"day":\(t / 86400),"attempts":3,"tokens":99,"entries":{"\(id)":{"kind":"memory","confidence":1,"expires":\(t + 500)}}}
     """
     try Data(old.utf8).write(to: file("jev-v1.json"))
-    for name in ["enabled", "hints", "inbox", "apply-v2"] {
+    for name in ["enabled", "hints", "inbox", "apply-v3"] {
       try Data().write(to: file("jev-" + name))
     }
     let upgrade = backlog.worker(dir)
     let migrated = await upgrade.start()
-    let empty = try String(contentsOf: file("jev-roles"))
+    let empty = try String(contentsOf: file("jev-roles-v3"))
     precondition(!migrated.applying && migrated.known == 0 && empty.isEmpty)
     precondition(migrated.calls == 3 && migrated.tokens == 99 && backlog.requests.count == 9)
-    for name in ["jev-v1.json", "jev-inbox", "jev-hints", "jev-apply-v2"] {
+    for name in ["jev-v1.json", "jev-inbox", "jev-hints", "jev-apply-v3"] {
       precondition(!FileManager.default.fileExists(atPath: file(name).path))
     }
     print("PASS migration keeps billing, drops resource history, starts in observation mode")
-    try JSONEncoder().encode(cached).write(to: file("jev-purpose-v2.json"))
+    try JSONEncoder().encode(cached).write(to: file("jev-purpose-v3.json"))
     let optIn = await upgrade.setApplying(true)
     precondition(optIn.applying)
     let restarted = backlog.worker(dir)
     let summary = await restarted.start()
-    let rolesAfter = try String(contentsOf: file("jev-roles"))
-    precondition(summary.applying && summary.development == 3 && summary.protected == 4 && summary.known == 10)
+    let rolesAfter = try String(contentsOf: file("jev-roles-v3"))
+    precondition(summary.applying && summary.development == 4 && summary.protected == 5 && summary.uncertain == 1 && summary.tentative == 2 && summary.known == 10)
     precondition(Set(rolesAfter.split(separator: "\n")) == Set(cached.roles.split(separator: "\n")))
     _ = await restarted.disconnect()
-    precondition(!FileManager.default.fileExists(atPath: file("jev-apply-v2").path))
+    precondition(!FileManager.default.fileExists(atPath: file("jev-apply-v3").path))
     print("PASS restart publishes strong roles and retains explicit permission until disconnect")
+
+    let upgradeDir = dir.appendingPathComponent("revision")
+    try FileManager.default.createDirectory(at: upgradeDir, withIntermediateDirectories: false)
+    func saved(_ name: String) -> URL { upgradeDir.appendingPathComponent("jev-" + name) }
+    let change = Fake()
+    change.saved = "fixture-value"
+    var previous = cached
+    previous.revision = "previous-criteria"
+    previous.attempts = 44
+    previous.tokens = 990
+    for name in ["enabled", "apply-v3", "roles-v3"] { try Data().write(to: saved(name)) }
+    try JSONEncoder().encode(previous).write(to: saved("purpose-v2.json"))
+    let initial = await change.worker(upgradeDir).start()
+    precondition(!initial.applying && initial.known == 0 && initial.calls == 44 && initial.tokens == 990)
+    precondition(!FileManager.default.fileExists(atPath: saved("purpose-v2.json").path))
+    try JSONEncoder().encode(previous).write(to: saved("purpose-v3.json"))
+    try Data("outdated".utf8).write(to: saved("roles-v3"))
+    try Data().write(to: saved("apply-v3"))
+    let revised = change.worker(upgradeDir)
+    let afterChange = await revised.start()
+    let cleared = try Data(contentsOf: saved("roles-v3"))
+    precondition(!afterChange.applying && afterChange.known == 0 && cleared.isEmpty)
+    precondition(afterChange.calls == 44 && afterChange.tokens == 990 && change.requests.isEmpty)
+    let newReview = "0000000000000001 node dependency-script runtime indirect package leaf builder worker-pool"
+    try Data("\(sample)\n\(newReview)\n".utf8).write(to: saved("inbox-v3"))
+    let classified = await revised.tick(now: t)
+    precondition(change.requests.first?.entry == "worker-pool" && classified.pending == 1 && classified.calls == 45)
+    let bookAfter = try JSONDecoder().decode(JevBook.self, from: Data(contentsOf: saved("purpose-v3.json")))
+    precondition(bookAfter.revision == JevAPI.revision && bookAfter.entries.count == 1)
+    print("PASS stale v2 and revised prompts reset decisions, preserve billing and prioritize missed launches")
+
+    var expiring = JevBook()
+    expiring.refresh(t)
+    for (kind, score, id) in [(JevKind.uncertain, 1.0, "a"), (.build, 0.69, "b"), (.worker, 0.9, "c")] {
+      expiring.record(JevResult(kind: kind, confidence: score, tokens: 3), for: [id], live: [], now: t)
+    }
+    expiring.refresh(t + 6 * 3600)
+    precondition(Set(expiring.entries.keys) == ["b", "c"] && expiring.entries["b"]?.role == nil)
+    expiring.refresh(t + 86400)
+    precondition(Set(expiring.entries.keys) == ["c"])
+    print("PASS uncertain and tentative roles expire early while strong matches survive")
 
     let full = dir.appendingPathComponent("full")
     try FileManager.default.createDirectory(at: full, withIntermediateDirectories: false)
-    let fullFeed = full.appendingPathComponent("jev-purpose-inbox")
-    let fullBook = full.appendingPathComponent("jev-purpose-v2.json")
+    let fullFeed = full.appendingPathComponent("jev-inbox-v3")
+    let fullBook = full.appendingPathComponent("jev-purpose-v3.json")
     let fullMock = Fake()
     fullMock.saved = "fixture-value"
     var filled = JevBook()
@@ -218,8 +264,8 @@ struct JevChecks {
     try Data().write(to: full.appendingPathComponent("jev-enabled"))
     let current = fullMock.worker(full)
     _ = await current.start()
-    let live = "\(hex(1)) bun test shell shell standalone leaf"
-    let incoming = [5001, 5002].map { "\(hex($0)) swiftc compile shell shell standalone leaf" }
+    let live = "\(hex(1)) bun test shell shell standalone leaf builder unknown"
+    let incoming = [5001, 5002].map { "\(hex($0)) swiftc compile shell shell standalone leaf builder unknown" }
     try Data(([live] + incoming).joined(separator: "\n").utf8).write(to: fullFeed)
     _ = await current.tick(now: t)
     status = await current.tick(now: t + 1)
@@ -250,10 +296,10 @@ struct JevChecks {
     try JSONEncoder().encode(filled).write(to: fullBook)
     let saturated = fullMock.worker(full)
     _ = await saturated.start()
-    try Data("\(hex(6003)) git fetch shell shell standalone leaf\n\(hex(6004)) bun test shell shell standalone leaf".utf8).write(to: fullFeed)
+    try Data("\(hex(6003)) git fetch shell shell standalone leaf builder unknown\n\(hex(6004)) bun test shell shell standalone leaf builder unknown".utf8).write(to: fullFeed)
     _ = await saturated.tick(now: t)
-    let fullRows = (1...JevBook.capacity).filter { $0 != 1 }.map { "\(hex($0)) node run shell shell standalone leaf" }
-    try Data((fullRows + ["\(hex(6003)) git fetch shell shell standalone leaf"]).joined(separator: "\n").utf8).write(to: fullFeed)
+    let fullRows = (1...JevBook.capacity).filter { $0 != 1 }.map { "\(hex($0)) node run shell shell standalone leaf builder unknown" }
+    try Data((fullRows + ["\(hex(6003)) git fetch shell shell standalone leaf builder unknown"]).joined(separator: "\n").utf8).write(to: fullFeed)
     status = await saturated.tick(now: t + 1)
     precondition(status.pending == 1 && status.calls == 1)
     try Data().write(to: fullFeed)

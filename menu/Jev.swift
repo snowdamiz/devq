@@ -1,9 +1,16 @@
 import Foundation
 import Security
+import CryptoKit
 
 // Only these typed fields are encoded. The local cache key never leaves the Mac.
 struct JevState: Encodable, Equatable {
-  let tool, operation, parent, launch, origin, behavior: String
+  let tool, operation, parent, launch, origin, behavior, ancestor, entry: String
+
+  var needsReview: Bool { launch == "indirect" || launch == "service" }
+  static let parents = ["agent", "shell", "wrapper", "builder", "runtime", "other"]
+  static let entries = ["unknown", "test-runner", "type-checker", "language-service", "code-quality",
+                        "bundler", "worker-pool", "browser-tool", "script-runner", "command",
+                        "compiled-script", "test-suite"]
 
   static let tools = Set("""
     bun node deno tsgo tsc go cargo rustc javac java gradle swift swiftc swift-frontend xcodebuild clang clang++ ld git cmake python python3 pytest ruby rspec dotnet esbuild vite webpack eslint biome ffmpeg gcc g++ zig docker wasm-opt browser other
@@ -15,17 +22,18 @@ struct JevState: Encodable, Equatable {
 
   var valid: Bool {
     Self.tools.contains(tool) && Self.operations.contains(operation) &&
-      ["agent", "shell", "wrapper", "builder", "runtime", "other"].contains(parent) &&
-      ["agent", "shell", "wrapper", "indirect", "service", "runner"].contains(launch) &&
+      Self.parents.contains(parent) && Self.parents.contains(ancestor) && Self.entries.contains(entry) &&
+      ["agent", "shell", "indirect", "service", "runner"].contains(launch) &&
       ["project", "toolchain", "package", "standalone"].contains(origin) &&
       ["leaf", "children", "network"].contains(behavior)
   }
 
   static func parse(_ line: Substring) -> (String, Self)? {
     let c = line.split(whereSeparator: \.isWhitespace).map(String.init)
-    guard c.count == 7, c[0].utf8.count == 16, c[0] != "0000000000000000",
+    guard c.count == 9, c[0].utf8.count == 16, c[0] != "0000000000000000",
           c[0].allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-    let state = Self(tool: c[1], operation: c[2], parent: c[3], launch: c[4], origin: c[5], behavior: c[6])
+    let state = Self(tool: c[1], operation: c[2], parent: c[3], launch: c[4], origin: c[5],
+                     behavior: c[6], ancestor: c[7], entry: c[8])
     return state.valid ? (c[0], state) : nil
   }
 }
@@ -63,9 +71,10 @@ struct JevAPI {
   private struct Question: Encodable {
     let type = "choice"
     let instructions = """
-      Classify the purpose of a headless process. Wrapper means an explicit DevQ batch launch.
+      Classify a headless process. Indirect and service launches have no confirmed batch origin.
       Agent means a coding agent ancestor. A builder parent runs development tasks.
-      Script labels describe the entry point. Network means an open socket, possibly IPC.
+      Entry describes the script family. Ancestor is a launcher above the immediate parent.
+      Network means an open socket, possibly IPC. A worker pool may serve tests or a live service.
       A runtime alone is weak evidence. Choose uncertain if the broad purpose is unclear.
       """
     let criteria = [
@@ -84,6 +93,18 @@ struct JevAPI {
     let model = "jev-latest"
     let questions = ["purpose": Question()]
   }
+  // Invalidate decisions when the model, prompt, criteria or encoded fields
+  // change. The digest is computed locally over a fixed synthetic example.
+  static let probe = JevState(tool: "other", operation: "unknown", parent: "other",
+                              launch: "runner", origin: "standalone", behavior: "leaf",
+                              ancestor: "other", entry: "unknown")
+  static let revision: String = {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    guard let data = try? encoder.encode(Request(state: probe)) else { return UUID().uuidString }
+    return Data(SHA256.hash(data: data)).base64EncodedString()
+  }()
+
   private struct Response: Decodable {
     struct Answer: Decodable {
       let type: String

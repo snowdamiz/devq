@@ -66,7 +66,7 @@ struct Snapshot {
   var pressure = 0, learned = 0, cores = 0
   var completedPerMinute: Int?
   var jevMode: String?
-  var jevCandidates: Int?, jevExclusions: Int?
+  var jevCandidates: Int?, jevExclusions: Int?, jevQueued: Int?, jevProtected: Int?
   var ram = 0.0, jobCPU = 0.0, charged = 0.0
   var systemCPU: Double?
   var otherCPU = 0.0
@@ -141,6 +141,8 @@ struct Snapshot {
       guard let count = Int(metrics[3][i + 2]), count >= 0 else { continue }
       if metrics[3][i + 1] == "candidates" { jevCandidates = count }
       if metrics[3][i + 1] == "exclusions" { jevExclusions = count }
+      if metrics[3][i + 1] == "queued" { jevQueued = count }
+      if metrics[3][i + 1] == "protected" { jevProtected = count }
     }
     learned = Int(metrics[4][7]) ?? 0
     workers = lines.dropFirst(6).compactMap(Worker.init)

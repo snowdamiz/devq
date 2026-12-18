@@ -28,7 +28,7 @@ def lines():
 
 with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
     state = Path(tmp).resolve()
-    inbox = state / "jev-purpose-inbox"
+    inbox = state / "jev-inbox-v3"
     marker = state / "jev-enabled"
     (state / "profiles").write_text("bun 300 1\n")
     (state / "meter").write_text("2 0 1 4 .65")
@@ -49,23 +49,32 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         wait(lambda: f"{prior.pid}  accounted" in status() and "Light 1 " in status())
         assert not inbox.exists()
         marker.touch()
+        wrapped = sp.Popen([root / "build/devqd-lab", "client", state, "run", "--", state / "bun",
+                            "run", "scripts/private.ts"], cwd=state, start_new_session=True,
+                           stdout=sp.PIPE, stderr=sp.PIPE)
+        processes.append(wrapped)
+        wait(lambda: "Waiting 1 " in status() and inbox.exists())
+        assert not lines()
+        print("PASS explicit DevQ worker still queues locally and consumes no Jev request")
         args = ("run", "--token", "private-value")
         worker = start("bun", *args)
         wait(lambda: len(lines()) == 1 and f"{worker.pid}  waiting" in status())
         text = inbox.read_text()
         assert " bun run " in text and "standalone leaf" in text and "Jev mode observe" in status()
         assert all(x not in text for x in ["private", "token", str(state), "test", "idle"])
+        assert len(text.split()) == 9 and text.split()[-1] == "unknown"
         assert inbox.stat().st_mode & 0o077 == 0
         print("PASS only ambiguous heavy workers reach the private categorical feed")
         key = lines()[0].split()[0]
         (state / "jev-hints").write_text(f"{key} m {int(time.time()) + 600}\n")
-        (state / "jev-roles").write_text(f"{key} s {int(time.time()) + 600}\n")
+        (state / "jev-roles-v3").write_text(f"{key} s 850 {int(time.time()) + 600}\n")
         wait(lambda: "Jev exclusions 1" in status())
         shadow = start("bun", *args)
         wait(lambda: f"{shadow.pid}  waiting" in status())
         assert "critical memory pressure" in status() and "jev-ram" not in status()
+        assert "Jev queued 0   Jev protected 0" in status()
         print("PASS observation mode ignores legacy hints and never changes a queue decision")
-        apply = state / "jev-apply-v2"
+        apply = state / "jev-apply-v3"
         apply.touch()
         wait(lambda: "Jev mode apply" in status())
         server = start("bun", *args)
@@ -73,6 +82,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         assert f"{shadow.pid}  waiting" in status() and f"{worker.pid}  waiting" in status()
         build = start("bun", "test")
         wait(lambda: f"{build.pid}  waiting" in status())
+        assert "Jev queued 0   Jev protected 1" in status()
         print("PASS server role protects a repeat launch only, known tests retain their local queue")
         manual = state / "policy.automatic"
         manual.touch()
@@ -118,20 +128,22 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
     try:
         wait(lambda: "Jev mode observe" in status())
         first = launch()
-        wait(lambda: f"{first}  priority" in status() and "builder indirect" in (state / "jev-purpose-inbox").read_text())
-        key = (state / "jev-purpose-inbox").read_text().split()[0]
-        (state / "jev-roles").write_text(f"{key} w {int(time.time()) + 600}\n")
+        wait(lambda: f"{first}  priority" in status() and "builder indirect" in (state / "jev-inbox-v3").read_text())
+        key = (state / "jev-inbox-v3").read_text().split()[0]
+        (state / "jev-roles-v3").write_text(f"{key} w 900 {int(time.time()) + 600}\n")
         wait(lambda: "Jev candidates 1" in status())
         second = launch()
         wait(lambda: f"{second}  priority" in status())
+        assert "Jev queued 0   Jev protected 0" in status()
         print("PASS unfamiliar build child identified but left running in observation mode")
-        (state / "jev-apply-v2").touch()
+        (state / "jev-apply-v3").touch()
         wait(lambda: "Jev mode apply" in status())
         third = launch()
         wait(lambda: f"{third}  waiting" in status())
         assert all(f"{pid}  priority" in status() for pid in (first, second))
+        assert "Jev queued 1   Jev protected 0" in status()
         print("PASS opt-in only queues the new build child with a matching local parent and role")
-        (state / "jev-apply-v2").unlink()
+        (state / "jev-apply-v3").unlink()
         wait(lambda: "Jev mode observe" in status())
         fourth = launch()
         wait(lambda: f"{fourth}  priority" in status())
@@ -139,6 +151,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
         (state / "meter.new").write_text("2 0 1 1 .15")
         (state / "meter.new").replace(state / "meter")
         wait(lambda: f"{third}  running" in status())
+        assert "Jev queued 1   Jev protected 0" in status()
         print("PASS disabling preserves existing ticket and local controller resumes when safe")
     finally:
         if daemon.poll() is None:

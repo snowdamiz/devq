@@ -77,7 +77,7 @@ struct JevSettings: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 15) {
+    VStack(alignment: .leading, spacing: 13) {
       HStack {
         Button(action: back) {
           Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
@@ -93,36 +93,55 @@ struct JevSettings: View {
               systemImage: "square.stack.3d.up.fill").font(.headline).foregroundStyle(iris)
         if status.enabled {
           HStack {
-            number(status.known, "Classified")
+            number(status.known, "Reviewed")
             number(status.pending, "Pending")
-            number(status.calls, "Calls today")
+            number(status.calls, "Calls today").help("All Jev attempts today, including earlier versions. Resets at midnight UTC.")
           }
           Divider()
-          Text("\(status.development) development · \(status.protected) protected · \(status.known - status.development - status.protected) unsure")
-          if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions {
-            Text("Recent matches  ·  \(candidates) to queue  ·  \(exclusions) to protect")
-              .foregroundStyle(.secondary)
-              .help("Distinct patterns from the last five seconds where the role differs from DevQ’s local classification. These are suggestions, not verified mistakes.")
-          }
+          HStack {
+            Text("\(status.development) development")
+            Spacer()
+            Text("\(status.protected) protected")
+            Spacer()
+            Text("\(status.uncertain) uncertain")
+          }.font(.system(size: 12, weight: .medium)).monospacedDigit()
+          Text("\(status.tentative) role predictions below 85% confidence")
+            .font(.callout).foregroundStyle(.secondary)
+            .help("Included in the development and protected totals. Uncertain means Jev could not choose a role. Each pattern is counted once.")
         } else {
           Text("Jev helps identify unfamiliar background processes. Start in observation mode and review its suggestions here.")
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(16).modifier(GlassCard())
       if status.enabled {
         VStack(alignment: .leading, spacing: 6) {
+          if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions,
+             let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
+            HStack {
+              Text("Suggested now").foregroundStyle(.secondary)
+              Spacer()
+              Text("\(candidates) to queue · \(exclusions) to protect")
+            }.help("Distinct recent patterns that differ from local rules, subject to safety checks.")
+            HStack {
+              Text("Since start").foregroundStyle(.secondary)
+              Spacer()
+              Text("\(queued) queued · \(protected) protected").fontWeight(.medium)
+            }.help("Jobs paused by a Jev promotion and jobs excluded from control by Jev since the controller started.")
+            Divider().padding(.vertical, 3)
+          }
           Toggle("Apply roles to new jobs", isOn: Binding(
             get: { status.applying }, set: { controller.setApplying($0) }
           )).toggleStyle(.switch).controlSize(.small).font(.headline)
           Text(snapshot.jevMode == "apply" && status.applying ?
-            "Strong matches can change which new jobs qualify. DevQ handles all resource limits locally." :
-            "Observing only. Queue decisions stay local. Applying roles requires Automatic mode.")
+            "DevQ checks local evidence and confidence before applying any role." :
+            status.applying ? "Observing only. Applying roles requires Automatic mode and a live controller." :
+            "Observing only. Suggestions do not change the queue.")
             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
       }
       VStack(alignment: .leading, spacing: 7) {
         Label("What goes to TypeSafe", systemImage: "lock.shield")
           .font(.headline)
-        Text("Only labels for the tool, operation, parent, launch context, origin and behavior.")
+        Text("Only categories for the tool, task, entry point, ancestry, launch, origin and behavior.")
         Text("Commands, paths, unknown names and resource use stay on this Mac.")
           .foregroundStyle(.secondary)
       }
@@ -139,8 +158,8 @@ struct JevSettings: View {
             .font(.callout).foregroundStyle(.secondary)
         }
       } else {
-        Text("\(status.tokens.formatted()) input tokens today · Resets at midnight UTC")
-          .foregroundStyle(.secondary)
+        Text("\(status.calls.formatted()) / 5,000 calls · \(status.tokens.formatted()) input tokens today")
+          .font(.callout).foregroundStyle(.secondary)
       }
       Spacer(minLength: 0)
       VStack(alignment: .leading, spacing: 10) {

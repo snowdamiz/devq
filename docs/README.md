@@ -53,17 +53,29 @@ The menu is optional. On an existing DevQ 2 installation, run only `sh menu/inst
 
 DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API key](https://console.typesafe.ai/keys) and choose **Verify and enable**. One synthetic check verifies the key before DevQ saves it in Keychain. TypeSafe [bills for input tokens](https://typesafe.ai/pricing). Review its [retention settings](https://help.typesafe.ai/articles/5974925716) before connecting.
 
-**Observation is the default.** Jev classifies unfamiliar background work. The menu and `devq status` show potential queue candidates and exclusions among the distinct patterns seen in the last five seconds. These are possible disagreements with DevQ. They do not measure accuracy or count jobs actually paused.
+**Observation is the default.** Jev reviews ambiguous background work. It prioritizes unfamiliar launchers outside the normal queue and reserves every fourth request for the oldest pending pattern. Explicit DevQ launches, known batch compilers and tests, terminals, protected apps and system processes stay local.
 
-**Apply roles to new jobs** lets DevQ use a cached [classification](https://docs.typesafe.ai/primitives/choice) in Automatic mode. Confidence and winning probability must both reach 85%.
+**Reading the menu**
 
-- A build or background development worker needs independent local evidence, such as a build command or project toolchain, before it can join the queue. Normal observation, safety checks and FIFO rules still apply.
-- Servers, sessions, personal apps and system helpers stay running. Browser automation follows the existing browser checks. A browser label alone cannot queue a browser.
-- Unknown, weak or expired answers leave local rules unchanged. Running jobs keep their decisions. Manual mode always observes. DevQ alone estimates CPU and memory needs and sets limits.
+- **Reviewed** counts cached patterns. Development and protected include tentative guesses. Uncertain means Jev could not pick a role. The confidence line shows how many guesses scored below 85%.
+- **Suggested now** counts potential changes among patterns seen in the last five seconds. **Since start** counts workers actually paused or excluded from management because of Jev. Neither measures accuracy.
+- **Calls today** includes earlier versions, verification and unsuccessful attempts. Matching pending inputs share a call. The limit is 5,000 attempts per UTC day.
 
-Only fixed categories for tool, operation, parent, launch context, installation origin and behavior go to Jev. Unknown names, commands, paths, environment values, process IDs, local hashes and resource readings stay on the Mac. DevQ skips known batch compilers and tests, terminal sessions, protected apps and system processes.
+**Apply roles to new jobs** uses cached roles in Automatic mode. DevQ uses the lower of model confidence and winning probability. These starting thresholds are conservative settings, pending validation on more workloads.
 
-The menu reuses up to 4,096 classifications for 30 days. A new checkout, launch context or change such as spawning children can trigger a fresh classification. Pending patterns with identical labels share one request. The limit is 5,000 attempts per UTC day. Upgrading discards old resource predictions and preserves daily usage.
+| Decision | Minimum score |
+| --- | --- |
+| Queue an indirect worker with one local signal | 90% |
+| Queue an indirect worker with two or more signals | 75% |
+| Queue a service-launched worker with at least two signals | 95% |
+| Protect a locally recognized browser tool or language service | 70% |
+| Protect another potential session, service or personal app | 85% |
+
+Local signals come from the task or tool family, project or toolchain installation and a build parent. Only independent workers without children or open sockets can be paused. DevQ still enforces observation, FIFO, browser checks, thermal and memory limits. Manual mode only observes. A late answer cannot pause an existing job.
+
+Only fixed categories for the tool, operation, parent, ancestor, launch, origin, entry point and behavior go to Jev. Commands, paths, unknown names, environment values, IDs and resource readings stay local.
+
+DevQ holds up to 4,096 answers. Uncertain answers expire after six hours, tentative labels after a day and stronger matches after 30 days. Changing the model setting, question or request schema clears old decisions and returns to observation. Patterns are reviewed again when they recur. Daily usage survives upgrades.
 
 Quitting the menu stops requests. Cached roles can still apply until expiry. **Disconnect and remove key** disables their use, removes the key and retains local history and the daily count.
 

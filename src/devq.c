@@ -86,9 +86,9 @@ typedef struct {
 typedef struct {
   pid_t pid, ppid;
   uint64_t birth, image, key, instance, roleKey;
-  const char *operation, *origin;
+  const char *operation, *origin, *entry;
   enum Scope launchScope;
-  bool completeArgs, rolePromoted;
+  bool completeArgs, rolePromoted, roleProtect;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;

@@ -40,10 +40,11 @@ import Foundation
       """
     let s = Snapshot(input)
     precondition(s.completedPerMinute == nil)
-    precondition(s.jevCandidates == nil && s.jevExclusions == nil)
+    precondition(s.jevCandidates == nil && s.jevExclusions == nil && s.jevQueued == nil && s.jevProtected == nil)
     let impact = Snapshot(input.replacingOccurrences(of: "Released 0",
-      with: "Released 7   Jev mode observe   Jev candidates 16   Jev exclusions 0   Completed/min 4"))
+      with: "Released 7   Jev mode observe   Jev candidates 16   Jev exclusions 0   Jev queued 2   Jev protected 3   Completed/min 4"))
     precondition(impact.jevMode == "observe" && impact.jevCandidates == 16 && impact.jevExclusions == 0 && impact.completedPerMinute == 4)
+    precondition(impact.jevQueued == 2 && impact.jevProtected == 3)
     print("PASS Jev classification counts distinguish zero from an older controller")
     func rate(_ text: String) -> Int? {
       Snapshot(input.replacingOccurrences(of: "Released 0", with: "Released 7   Completed/min \(text)")).completedPerMinute
