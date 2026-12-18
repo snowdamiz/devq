@@ -87,7 +87,7 @@ typedef struct {
   pid_t pid, ppid;
   uint64_t birth, image, key, instance, roleKey;
   enum Scope launchScope;
-  bool completeArgs, rolePromoted, rolePending, roleExcluded;
+  bool completeArgs, rolePromoted, rolePending, roleExcluded, attachedIPC;
   uint64_t terminalParent;
   uint32_t terminalDevice;
   bool terminalWrapped, terminalObserve;

@@ -302,7 +302,7 @@ static void module_owner(LaunchFacts *f, const char *path) {
     if (simple_name(name, sizeof(name))) strlcpy(f->package, name, sizeof(f->package));
   }
 }
-static void launch_facts(LaunchFacts *f, int ac, char **av) {
+static void launch_facts(LaunchFacts *f, const char *exe, int ac, char **av) {
   if (ac < 2) return;
   int i = 1;
   const char *bin = "node_modules/.bin/";
@@ -326,7 +326,7 @@ static void launch_facts(LaunchFacts *f, int ac, char **av) {
         IS(dot, ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".cjs", ".mjs", ".py", ".rb",
            ".php", ".lua", ".sh", ".bash", ".zsh", ".swift", ".pl", ".exs", ".jar", ".go", ".r", ".R"))
       strlcpy(f->script, name, sizeof(f->script));
-    else if ((verb || (f->launcher[0] && !strchr(av[i], '.'))) &&
+    else if ((verb || ((f->launcher[0] || task_runtime(exe)) && !strchr(av[i], '.'))) &&
              simple_name(av[i], sizeof(f->task)))
       strlcpy(f->task, av[i], sizeof(f->task));
     if (f->script[0] && !f->launcher[0]) module_owner(f, av[i]);
@@ -354,6 +354,27 @@ static void launch_facts(LaunchFacts *f, int ac, char **av) {
     if (f->options[0]) strlcat(f->options, " ", sizeof(f->options));
     strlcat(f->options, flag, sizeof(f->options));
   }
+}
+// A parent awaiting service heartbeats can time out if its IPC peer is
+// stopped. Standard streams alone are common on independent batch jobs.
+// This is a control veto only. Jev still decides the role of both processes.
+static bool heartbeat_ipc(pid_t pid, int ac, char **av) {
+  bool ping = false, service = false;
+  for (int i = 1; i < ac && !EQ(av[i], "--"); i++) {
+    ping |= EQ(av[i], "--ping");
+    service |= EQ(av[i], "--service") || !strncmp(av[i], "--service=", 10);
+  }
+  if (!ping || !service) return false;
+  struct proc_fdinfo fd[64];
+  int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));
+  if (bytes <= 0 || bytes >= (int)sizeof(fd)) return true;
+  bool input = false, output = false;
+  for (int i = 0; i < bytes / (int)sizeof(*fd); i++) {
+    if (fd[i].proc_fdtype != PROX_FDTYPE_SOCKET && fd[i].proc_fdtype != PROX_FDTYPE_PIPE) continue;
+    input |= fd[i].proc_fd == STDIN_FILENO;
+    output |= fd[i].proc_fd == STDOUT_FILENO;
+  }
+  return input && output;
 }
 static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *digest, LaunchFacts *facts) {
   static char buf[1048576];
@@ -395,13 +416,14 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   if (digest) {
-    if (facts && complete) launch_facts(facts, ac, av);
+    if (facts && complete) launch_facts(facts, base(path), ac, av);
     if (complete && ac > 0) *digest = signature(base(path), ac, av);
     memset_s(buf, sizeof(buf), 0, len);
     return complete && ac > 0;
   }
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
   if (j->terminalParent && (!complete || ac < 2)) j->terminalObserve = true;
+  j->attachedIPC = heartbeat_ipc(j->pid, ac, av);
   j->testRunner = test_command(j->exe, ac, av);
   j->detachedTest = complete && j->testRunner;
   if (EQ(j->exe, "git")) {

@@ -114,7 +114,7 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
          agent_terminal(b, &wrapped, &observe) == j->terminalParent &&
          !observe && wrapped == j->terminalWrapped &&
          j->key && proc_pidpath(j->pid, path, sizeof(path)) > 0 &&
-         identify(&current, path, false) && !current.terminalObserve &&
+         identify(&current, path, false) && !current.terminalObserve && !current.attachedIPC &&
          current.image == j->image && current.key == j->key;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
@@ -136,7 +136,7 @@ static bool can_park(Job *j) {
     Job current = *j;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (!j->key || proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
-        current.key != j->key || current.detachedTest != j->detachedTest ||
+        current.attachedIPC || current.key != j->key || current.detachedTest != j->detachedTest ||
         current.gitReader != j->gitReader || (j->rolePromoted && !valid_promotion(&current)))
       return false;
   }
@@ -279,7 +279,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     return false;
   }
   if (!old) {
-    j->learnable = fresh_worker(r.ri_proc_start_abstime, mach_absolute_time());
+    j->learnable = !j->attachedIPC && fresh_worker(r.ri_proc_start_abstime, mach_absolute_time());
     j->guarded |= !j->learnable || j->terminalObserve;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;

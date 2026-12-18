@@ -1,7 +1,9 @@
 """Exercise the controller side with real processes and no credentials or network."""
 from pathlib import Path
 import json
+import os
 import shutil
+import socket
 import subprocess as sp
 import tempfile
 import time
@@ -54,6 +56,54 @@ def answer_all():
         publish(keys)
         published.clear()
         published.update(keys)
+
+
+with tempfile.TemporaryDirectory(prefix="devq-sandbox-ipc-") as tmp:
+    state = Path(tmp).resolve()
+    inbox = state / "jev-inbox-v4"
+    (state / "jev-enabled-v4").touch()
+    (state / "jev-apply-v4").touch()
+    (state / "profiles").write_text("tool 128 1\n")
+    (state / "meter").write_text("2 0 1 4 .65")
+    shutil.copy2(root / "build/worker", state / "tool")
+    processes = []
+    endpoints = []
+    published = set()
+    auto_roles = True
+    daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
+    try:
+        wait(lambda: "Jev mode apply" in status())
+        # An attached heartbeat service must be measured without pausing the
+        # protocol. Ordinary commands using the same image retain their tickets.
+
+        def launch(*args):
+            reader, output = socket.socketpair()
+            writer, input_fd = socket.socketpair()
+            endpoints.extend([reader, writer])
+            with input_fd, output:
+                p = sp.Popen([state / "tool", *args], cwd=state, stdin=input_fd, stdout=output)
+            processes.append(p)
+            return p.pid
+
+        service = launch("--service=1.2.3", "--ping")
+        independent = launch("--compile")
+        option = launch("--service=example")
+        separated = launch("--", "--service=example", "--ping")
+        wait(lambda: all(f"{pid}  waiting" in status() for pid in (independent, option, separated)))
+        wait(lambda: f"{service}  waiting" in status() or f"{service}  accounted" in status())
+        assert f"{service}  accounted" in status(), "attached service incorrectly queued"
+        row = sp.check_output(["ps", "-p", str(service), "-o", "state=,nice="], text=True).split()
+        assert "T" not in row[0] and int(row[1]) == 0
+        print("PASS Jev worker role preserves attached service IPC and still queues independent commands")
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=5)
+        for p in reversed(processes):
+            stop_fixture(p)
+        for fd in endpoints:
+            fd.close()
+        auto_roles = False
 
 
 with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
@@ -206,6 +256,10 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         assert f"{wrapped}  waiting" in status()
         wait(lambda: any(l.split("\t")[1:3] == ["node", "devqd-lab"] for l in lines()))
         assert "private" not in inbox.read_text()
+        tasks = [l.split("\t") for l in lines() if l.split("\t")[1] == "bun"]
+        assert any(len(f) == 12 and f[7] == "test" and f[11][0] == "0" for f in tasks)
+        assert any(len(f) == 12 and f[7] == "test" and f[11][0] == "1" for f in tasks)
+        print("PASS test and watch commands have separate upstream context even in the same runtime")
         assert any(len(f) == 13 and f[6] == "worker.js" and f[12] == "runner"
                    for f in (l.split("\t") for l in lines()))
         assert any(len(f) == 13 and f[7:9] == ["test", "--reporter"] and f[12] == "runner"
@@ -286,7 +340,15 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
             browser_answer = "a"
             published.clear()
             wait(lambda: f"fresh-viewer  [1 process, parent {unlabeled}]" in status())
-            wait(lambda: any("accounted" in l and l.endswith("  bun") for l in status().splitlines()))
+            # The direct subcommand now identifies this two-process family.
+            # Check its session as well as its disposition, even with unrelated Bun work.
+            def hook_accounted():
+                for row in status().splitlines():
+                    if "accounted" in row and "family" in row and "  bun  [2 processes," in row:
+                        if os.getsid(int(row.split()[0])) == hook:
+                            return True
+                return False
+            wait(hook_accounted)
             wait(lambda: f"chrome  [1 process, parent {browser}]" in status())
             assert why(hook)["state"] == why(browser)["state"] == "clear"
             wait(lambda: any(l.split("\t")[1] == "chrome" for l in lines()))

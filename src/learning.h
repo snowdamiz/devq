@@ -24,8 +24,11 @@ static uint64_t tag(const void *text, size_t len) {
 static bool task_switch(const char *arg) {
   return IS(arg, "--silent", "--bun", "--no-env-file", "--if-present");
 }
+// These runtimes accept both direct subcommands and "run <task>".
+// This describes argument layout only. No role is inferred from the name.
+static bool task_runtime(const char *exe) { return IS(exe, "bun", "bun.native", "deno"); }
 static int run_index(const char *exe, int ac, char **av) {
-  if (!IS(exe, "bun", "bun.native", "deno")) return 0;
+  if (!task_runtime(exe)) return 0;
   int i = 1;
   while (i < ac && task_switch(av[i])) i++;
   return i < ac && EQ(av[i], "run") ? i : 0;
