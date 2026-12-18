@@ -15,8 +15,85 @@ private final class Fake {
   }
 }
 
+private actor ProviderGate {
+  private var waiting: CheckedContinuation<Void, Never>?
+  private var started: CheckedContinuation<Void, Never>?
+  private(set) var calls: [String] = []
+
+  func answer(_ state: JevState) async throws -> JevResult {
+    calls.append(state.executable)
+    if state.executable == "slow" {
+      precondition(waiting == nil)
+      await withCheckedContinuation { continuation in
+        waiting = continuation
+        started?.resume()
+        started = nil
+      }
+    }
+    if state.executable == "limit" { throw JevError.busy }
+    return JevResult(kind: .build, confidence: 0.97, tokens: 17)
+  }
+
+  func waitForStart() async {
+    if waiting == nil { await withCheckedContinuation { started = $0 } }
+  }
+  func release() {
+    waiting?.resume()
+    waiting = nil
+  }
+}
+
 @main
 struct JevChecks {
+  static func testLanes(_ root: URL) async throws {
+    let dir = root.appendingPathComponent("lanes")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    try Data().write(to: dir.appendingPathComponent("jev-enabled-v4"))
+    let gate = ProviderGate()
+    let client = JevLearning(directory: dir, lanes: 4,
+      classify: { state, _ in try await gate.answer(state) }, readKey: { "fixture" }, deleteKey: {})
+    _ = await client.start()
+    func feed(_ names: [String]) throws {
+      let rows = names.enumerated().map { index, name in
+        "\(String(format: "%016x", index + 1))\t\(name)\tshell\t00000\t1"
+      }
+      try Data(rows.joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("jev-inbox-v4"), options: .atomic)
+    }
+    let now = Int(Date().timeIntervalSince1970)
+    try feed(["slow"])
+    let first = Task { await client.tick(now: now) }
+    await gate.waitForStart()
+    try feed(["slow", "slow", "second", "third", "fourth", "fifth"])
+    let fast = await client.tick(now: now)
+    precondition(fast.known == 3 && fast.pending == 3 && fast.calls == 4)
+    let fifth = await client.tick(now: now)
+    precondition(fifth.known == 4 && fifth.calls == 5)
+    let live = try String(contentsOf: dir.appendingPathComponent("jev-roles-v4"))
+    precondition(live.split(separator: "\n").count == 4)
+    await gate.release()
+    let complete = await first.value
+    let calls = await gate.calls
+    precondition(complete.known == 6 && complete.pending == 0 && complete.tokens == 85)
+    precondition(calls.sorted() == ["fifth", "fourth", "second", "slow", "third"])
+    print("PASS slow reply leaves three lanes free, publishes faster answers and joins a late duplicate")
+
+    try feed(["slow", "slow", "second", "third", "fourth", "fifth", "limit", "ok", "a", "b", "wait"])
+    let limited = await client.tick(now: now + 1)
+    let backedOff = await client.tick(now: now + 58)
+    precondition(limited.calls == 9 && backedOff.calls == 9 && backedOff.pending == 2)
+    precondition(backedOff.message == JevError.busy.rawValue)
+    print("PASS successful concurrent replies preserve provider backoff")
+
+    try feed(["slow", "slow", "second", "third", "fourth", "fifth", "limit", "ok", "a", "b", "wait", "slow"])
+    let late = Task { await client.tick(now: now + 65) }
+    await gate.waitForStart()
+    _ = await client.disconnect()
+    await gate.release()
+    let closed = await late.value
+    precondition(!closed.enabled && !FileManager.default.fileExists(atPath: dir.appendingPathComponent("jev-roles-v4").path))
+    print("PASS disconnect rejects a late reply from an earlier generation")
+  }
+
   static func testPrivateFile(_ root: URL) async throws {
     let fs = FileManager.default
     let credentials = root.appendingPathComponent("credentials")
@@ -192,6 +269,7 @@ struct JevChecks {
     defer { try? FileManager.default.removeItem(at: dir) }
     func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
     try await testPrivateFile(dir)
+    try await testLanes(dir)
     let mock = Fake()
     let worker = mock.worker(dir)
     let t = Int(Date().timeIntervalSince1970)
@@ -464,6 +542,13 @@ struct JevChecks {
     precondition(retained.entries[hex(1)]?.expires == t + 301)
     precondition(retained.entries[hex(2)] == nil && retained.entries[hex(3)] == nil)
     precondition(retained.entries[hex(5001)] != nil && retained.entries[hex(5002)] != nil)
+    try Data("\(hex(2))\tcompiler\tshell\t00000\t0".utf8).write(to: fullFeed)
+    _ = await current.tick(now: t + 2)
+    let returned = try JSONDecoder().decode(JevBook.self, from: Data(contentsOf: fullBook))
+    precondition(fullMock.requests.count == 1 && returned.entries[hex(2)]?.expires == t + 302)
+    precondition(returned.displaced.isEmpty)
+    print("PASS exact displaced role restored without a new call, persistence of overflow or expiry extension")
+    try Data(([live] + incoming).joined(separator: "\n").utf8).write(to: fullFeed)
     let relaunched = fullMock.worker(full)
     _ = await relaunched.start()
     _ = await relaunched.tick(now: t + 2)

@@ -4,10 +4,10 @@ import SwiftUI
 final class JevController: ObservableObject {
   @Published private(set) var status = JevStatus()
   @Published private(set) var saving = false
-  private let worker = JevLearning(directory: Local.directory)
+  private let worker = JevLearning(directory: Local.directory, lanes: 4)
   private var timer: Timer?
   private var revision = 0
-  private var active: Task<Void, Never>?
+  private var active = [UUID: Task<Void, Never>]()
 
   func start() {
     Task { @MainActor in
@@ -19,25 +19,22 @@ final class JevController: ObservableObject {
   private func schedule() {
     timer?.invalidate()
     guard status.enabled else { return }
-    timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+    let refresh = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
       self?.poll()
     }
-    timer?.tolerance = 0.05
+    refresh.tolerance = 0.02
+    RunLoop.main.add(refresh, forMode: .common)
+    timer = refresh
   }
 
   private func poll() {
-    let stamp = revision
-    let request = Task { @MainActor in
+    guard active.count < 4 else { return }
+    let stamp = revision, id = UUID()
+    active[id] = Task { @MainActor in
+      defer { active.removeValue(forKey: id) }
       let update = await worker.poll()
       guard stamp == revision, !Task.isCancelled else { return }
-      status = update
-    }
-    if active == nil {
-      active = request
-      Task { @MainActor in
-        await request.value
-        if revision == stamp { active = nil }
-      }
+      if status != update { status = update }
     }
   }
 
@@ -51,8 +48,8 @@ final class JevController: ObservableObject {
     saving = true
     revision += 1
     timer?.invalidate()
-    active?.cancel()
-    active = nil
+    for request in active.values { request.cancel() }
+    active.removeAll()
     Task { @MainActor in
       if let key { status = await worker.connect(key) }
       else { status = await worker.disconnect() }

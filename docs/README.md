@@ -61,6 +61,8 @@ Command words can reveal project names and separately supplied argument values. 
 
 **Observation is the default.** In Automatic mode, turn on **Apply roles to new jobs** to use Jev’s three categories. Only a development worker can qualify for suspension. Browser automation is measured as a group. Other processes stay protected. Answers below 70% are unresolved. The minimum confidence for suspension is 75% for batch launches, 90% for indirect launches and 95% for service launches. DevQ uses the lower of the reported confidence and winning probability. No role can override an interactive session, parent, connection or other local safety check.
 
+DevQ gathers the first fraction of a second of startup activity into one review. Identical requests in flight share one answer. Up to four distinct reviews can run at once. Recent patterns displaced from the disk cache can be reused in memory until their original expiry.
+
 New work runs during observation. If no answer arrives within four seconds, it continues running and later answers can guide future launches. Uncertain, low-confidence and protected answers cannot authorize a pause. **Since start** counts actual pauses and protections. The tooltip shows eligible workers and missed review windows. Explicit Git and browser launch requests still use local admission before work starts.
 
 Off, observation and manual modes use local resource scheduling without assigning roles. Jev requests stop when you quit the menu. Existing answers may apply until expiry. **Disconnect and remove key** disables Jev and removes the local key file.

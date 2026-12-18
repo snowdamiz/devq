@@ -2,7 +2,9 @@
 // process gets an observation before any queue eligibility checks.
 typedef struct {
   uint64_t key;
-  double last, first;
+  double last, first, publishAfter;
+  uint64_t owner, shape;
+  bool published;
   char executable[256], parent[256], flags[6];
   LaunchFacts launch;
   char ancestor[256], child[512], activity[7];
@@ -11,7 +13,9 @@ typedef struct {
   uint64_t key, birth, image;
   pid_t parent, helper;
   char comm[MAXCOMLEN + 1];
-  double seen, measured, cpuTime;
+  double seen, measured, cpuTime, settleAt;
+  double firstSeen, answeredAt, developmentAt;
+  uint64_t shape;
   bool busy, large;
 } JevIdentity;
 static JevIdentity jevIds[COUNT(pidmap)];
@@ -93,6 +97,7 @@ static void jev_refresh(Meter m) {
   jevPublishing = jevEnabled && (!jevLastScan || now - jevLastScan >= 1);
   if (!jevEnabled) {
     if (jevLastScan) {
+      unlink("jev-live-v1");
       unlink("jev-inbox-v4");
       memset(jevIds, 0, sizeof(jevIds));
     }
@@ -134,6 +139,9 @@ static bool remember(JevSample *s) {
   for (int i = 0; i < sampleCount; i++) {
     if (samples[i].key == s->key) {
       samples[i].last = now;
+      if (samples[i].owner != s->owner) samples[i].owner = 0;
+      if (samples[i].publishAfter > s->publishAfter)
+        samples[i].publishAfter = s->publishAfter;
       return true;
     }
   }
@@ -164,6 +172,20 @@ static void jev_activity(JevIdentity *id, pid_t pid, uint64_t birth, uint64_t im
   id->large |= r.ri_phys_footprint / MIB >= ramMiB / 64;
   id->measured = now;
   id->cpuTime = seconds;
+}
+
+// Keep the latest startup snapshot for this exact launch. If it exits,
+// the original snapshot still gets published. Do not replace a different
+// command, a shared observation or evidence already offered to Jev.
+static void coalesce_launch(uint64_t oldKey, uint64_t newKey, uint64_t owner, uint64_t shape) {
+  if (!oldKey || oldKey == newKey || !owner) return;
+  for (int i = 0; i < sampleCount; i++) {
+    JevSample *old = samples + i;
+    if (old->key == oldKey && !old->published && old->owner == owner && old->shape == shape) {
+      *old = samples[--sampleCount];
+      return;
+    }
+  }
 }
 
 // A stable, bounded set of child names. Only a single verified child
@@ -204,6 +226,7 @@ static void jev_scan(void) {
   }
   jevScanned = jevAnswered = jevWorkers = jevBrowsers = jevUncertain = jevOverflow = 0;
   time_t wall = time(NULL);
+  bool fullScan = jevPublishing;
   for (unsigned i = 0; i < count; i++) {
     struct kinfo_proc *p = procs + i;
     pid_t pid = p->kp_proc.p_pid, pp = p->kp_eproc.e_ppid;
@@ -215,8 +238,10 @@ static void jev_scan(void) {
     struct timeval start = p->kp_proc.p_starttime;
     uint64_t birth = start.tv_sec * 1000000ULL + start.tv_usec;
     JevIdentity scratch = {0}, *id = (unsigned)pid < COUNT(jevIds) ? &jevIds[pid] : &scratch;
-    if (jevPublishing || !id->key || id->birth != birth || id->parent != pp ||
-        !EQ(id->comm, p->kp_proc.p_comm)) {
+    bool changed = !id->key || id->birth != birth || id->parent != pp ||
+                   !EQ(id->comm, p->kp_proc.p_comm);
+    bool settling = id->settleAt && now >= id->settleAt;
+    if (fullScan || changed || settling) {
       char path[PROC_PIDPATHINFO_MAXSIZE] = "", parent[PROC_PIDPATHINFO_MAXSIZE] = "";
       bool havePath = proc_pidpath(pid, path, sizeof(path)) > 0;
       if (!havePath) path[0] = 0;
@@ -261,8 +286,24 @@ static void jev_scan(void) {
         // Older connections consented only to names and structural bits.
         memset(facts, 0, sizeof(*facts));
       }
+      uint64_t parentImage = tag(parent, strlen(parent));
+      sample.key = jev_key(&sample, image, parentImage, shape);
+      uint64_t identity[] = {(uint64_t)pid, birth, image, parentImage, (uint64_t)pp};
+      sample.owner = tag(identity, sizeof(identity));
+      sample.shape = shape;
+      if (changed || image != id->image || id->shape != shape) {
+        id->firstSeen = now;
+        id->answeredAt = id->developmentAt = 0;
+        // Wait for one usable CPU delta and initial children. Existing
+        // processes and exact cache hits need no startup delay.
+        id->settleAt = now > booted + .1 && !role_for(sample.key).kind ? now + .35 : 0;
+      } else if (id->settleAt) {
+        coalesce_launch(id->key, sample.key, sample.owner, shape);
+        if (settling) id->settleAt = 0;
+      }
+      sample.publishAfter = id->settleAt;
+      id->shape = shape;
       id->image = image;
-      sample.key = jev_key(&sample, image, tag(parent, strlen(parent)), shape);
       id->key = remember(&sample) ? sample.key : 0;
       id->birth = birth;
       id->parent = pp;
@@ -272,6 +313,9 @@ static void jev_scan(void) {
     if (!id->key) { jevOverflow++; continue; }
     JevRole role = role_for(id->key);
     if (role.kind) {
+      if (!id->answeredAt) id->answeredAt = now;
+      if (!id->developmentAt && (worker_role(role) || role.kind == 'a') && role.score >= 700)
+        id->developmentAt = now;
       jevAnswered++;
       if (role.kind == 'u') jevUncertain++;
       if (worker_role(role)) jevWorkers++;
@@ -280,15 +324,50 @@ static void jev_scan(void) {
   }
 }
 
+// Private snapshot for local audits. PID and birth identify the same
+// process across scans. Only elapsed times and role codes are exposed.
+// This file is never read by the provider client or the scheduler.
+static void jev_live(void) {
+  if (access("jev-measure", F_OK) != 0) {
+    unlink("jev-live-v1");
+    return;
+  }
+  FILE *out = fopen("jev-live-v1.new", "w");
+  if (!out) return;
+  for (unsigned i = 0; i < count; i++) {
+    pid_t pid = procs[i].kp_proc.p_pid;
+    if ((unsigned)pid >= COUNT(jevIds)) continue;
+    JevIdentity *id = jevIds + pid;
+    if (!id->key || id->seen != now) continue;
+    JevRole role = role_for(id->key);
+    fprintf(out, "%d %llu %c %.3f %.3f %.3f\n", pid, id->birth, role.kind ?: '-',
+            now - id->firstSeen, id->answeredAt ? id->answeredAt - id->firstSeen : -1.,
+            id->developmentAt ? id->developmentAt - id->firstSeen : -1.);
+  }
+  bool ok = !ferror(out);
+  if (!fclose(out) && ok) rename("jev-live-v1.new", "jev-live-v1");
+}
+
 static void jev_publish(void) {
+  if (!jevEnabled) return;
+  if (!jevPublishing) {
+    for (int i = 0; i < sampleCount; i++) {
+      if (!samples[i].published && samples[i].publishAfter <= now) {
+        jevPublishing = true;
+        break;
+      }
+    }
+  }
   if (!jevPublishing) return;
+  jev_live();
   FILE *f = fopen("jev-inbox-v4.new", "w");
   if (!f) return;
   for (int i = 0; i < sampleCount; i++) {
     JevSample *s = samples + i;
-    if (s->activity[0] && !jevContext) continue;
+    if (s->publishAfter > now || (s->activity[0] && !jevContext)) continue;
+    s->published = true;
     fprintf(f, "%016llx\t%s\t%s\t%s\t%d", s->key, s->executable, s->parent,
-            s->flags, s->first > booted + .1 && now - s->first < 4 && s->last == now);
+            s->flags, s->first > booted + .1 && now - s->first < 4 && now - s->last < 1.1);
     if (s->activity[0])
       fprintf(f, "\targv1\t%s\t%s\t%s\t%s\t%s", s->launch.words, s->launch.package,
               s->activity, s->child, s->ancestor);

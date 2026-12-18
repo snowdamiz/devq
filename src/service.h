@@ -164,6 +164,7 @@ int main(int argc, char **argv) {
       close(listener);
       unlink(endpoint.sun_path);
     }
+    unlink("jev-live-v1");
     unlink("status");
     unlink("waiting");
   }

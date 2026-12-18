@@ -209,6 +209,13 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         print("PASS full upstream intake includes existing, light, app, shell, agent and compiler processes")
         (state / "jev-apply-v4").touch()
         wait(lambda: "Jev mode apply" in status())
+        timing = state / "jev-live-v1"
+        assert not timing.exists()
+        (state / "jev-measure").touch()
+        wait(lambda: timing.is_file() and str(prior.pid) in timing.read_text().split())
+        assert timing.stat().st_mode & 0o077 == 0
+        assert all(len(row.split()) == 6 for row in timing.read_text().splitlines())
+        assert "private" not in timing.read_text() and str(state) not in timing.read_text()
         known = next(iter(keys("rustc")))
         answers = {known: ("p", 990), **{k: ("b", 990) for n in ["bash", "devq-agent", "Private App"]
                                       for k in keys(n)}}
@@ -216,6 +223,13 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         wait(lambda: "Jev answered 4 " in status())
         denied = start("rustc", "--token", "private-value")
         wait(lambda: "Jev protected 1 " in status())
+        def timing_for(pid):
+            return next((r.split() for r in timing.read_text().splitlines() if r.split()[0] == str(pid)), None)
+        wait(lambda: (r := timing_for(denied.pid)) and r[2] == "p" and float(r[4]) >= 0)
+        assert float(timing_for(denied.pid)[5]) < 0
+        (state / "jev-measure").unlink()
+        wait(lambda: not timing.exists())
+        print("PASS opt-in timing binds the live PID and birth to the controller decision and clears on opt-out")
         assert "Waiting 0 " in status() and "Jev protected 1 " in status()
         assert all(f"{p.pid}  " not in status() for p in [app, agent, shell])
         answers[known] = ("w", 990)

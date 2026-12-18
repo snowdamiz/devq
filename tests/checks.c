@@ -820,6 +820,25 @@ static void test_roles(void) {
 }
 
 static void test_jev_context(void) {
+  assert(!sampleCount);
+  JevSample a = {.key = 11, .owner = 1, .shape = 10, .publishAfter = now + .35};
+  assert(remember(&a));
+  coalesce_launch(11, 12, 2, 10);
+  coalesce_launch(11, 12, 1, 20);
+  assert(sampleCount == 1);
+  coalesce_launch(11, 12, 1, 10);
+  assert(!sampleCount);
+  assert(remember(&a));
+  a.owner = 2;
+  assert(remember(&a));
+  coalesce_launch(11, 12, 1, 10);
+  assert(sampleCount == 1 && !samples[0].owner);
+  samples[0].owner = 1;
+  samples[0].published = true;
+  coalesce_launch(11, 12, 1, 10);
+  assert(sampleCount == 1);
+  sampleCount = 0;
+  puts("PASS startup coalescing preserves shared inputs, changed projects, new identities and delivered evidence");
   const char *args[] = {"--brand-new", "verify", "pipeline", "/repo/a/source.unlisted",
                         "-q", "--custom=value", "--", "more", "--watch"};
   LaunchFacts facts = {0};
