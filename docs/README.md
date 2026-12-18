@@ -39,6 +39,8 @@ Choose the Q in the menu bar. Its number is the count of waiting workers. The me
 - **System** measures time in the kernel, including system calls made by your jobs. **Unassigned** covers other accounts, short-lived work and missing samples. The split is estimated over a four-second smoothing window.
 - **Waiting** shows each hold’s reason, position and duration. Individual process rows include kernel time, so they can exceed the user-mode share above the chart.
 
+**Jobs/min** counts managed workers that exited in the last 60 seconds, including failures. It excludes canceled waiters, observed helpers and browser or Git launch permissions. It resets when the controller restarts. The same count appears as `Completed/min` in `devq status`.
+
 Scroll for more workers, or right-click to copy a PID. The ellipsis menu shows hardware, load, thermal state and the number of learned patterns.
 
 **Tune the queue** by clicking the mode button at bottom right. Choose **Manual** to edit thresholds, then **Apply**. Pace sets the point where DevQ starts spacing out new jobs. Hold sets the upper threshold. Load matters under CPU contention. Swap I/O is measured in MiB per second. Increasing the memory reserve leaves more room for other apps. Lowering the wake delay threshold makes the controller more sensitive to scheduling stalls.
@@ -107,6 +109,8 @@ Larger jobs that need compression savings wait at least 1.5 seconds between star
 
 ## Background tests and Git
 
+DevQ can queue a headless `bun test` runner. Once a test starts, its timeout keeps ticking. DevQ charges the actual usage of its direct helpers and lets them run with the test. Nested test runners and separate sessions remain independently eligible for the queue.
+
 Keep the wrapper running until the worker exits. When starting separate test sessions, put the wrapper inside each session. If a launcher exits first, DevQ can still recognize a new headless Bun test session. It leaves watch mode, interactive terminals and unrelated orphan processes alone.
 
 For expensive Git operations, use `devq run -- git fetch` or `devq run -- git log --all`. The wrapper waits in the shared queue before Git starts. A cancelled request starts nothing. A running transfer, maintenance task or nested helper is measured without suspending it mid-operation. A heavy headless read such as a standalone history search can also join the queue automatically. Normal status checks, commits and pushes remain outside this mechanism.
@@ -121,7 +125,9 @@ For expensive Git operations, use `devq run -- git fetch` or `devq run -- git lo
 
 ## Local learning and optional hints
 
-DevQ learns peak CPU, peak memory and running duration for resource-intensive leaf jobs it observes from launch through exit. It excludes time spent waiting. It raises estimates on new peaks and reduces them gradually after lighter runs. It retains up to 1,024 patterns and discards entries older than 30 days when loading. Predictions are keyed by an installation-specific keyed hash of executable and argument structure. Similar invocations may share an estimate.
+DevQ learns peak CPU, peak memory and running duration for resource-intensive leaf jobs it observes from launch through exit. It excludes time spent waiting. It raises estimates on new peaks and reduces them gradually after lighter runs. It retains up to 4,096 patterns and discards entries older than 30 days when loading.
+
+Predictions use a private hash of the executable name, argument structure and working directory identity (device and inode). Separate checkouts learn independently. Similar commands in the same directory can still share a forecast. After upgrading from account-wide predictions, each directory learns afresh. If the directory is unavailable, DevQ relies on live measurements and any optional hints.
 
 The local `patterns` file records numeric estimates, counts, timestamps and hashed keys. DevQ inspects command arguments locally. It does not log command lines or environments. The latest status includes executable names. The summary log `history.csv` contains aggregate measurements about every four seconds. It rotates at 2 MiB and keeps one previous segment. Create the file `no-history` in the state directory to pause aggregate logging. This is separate from workload learning. No network service or scheduled account review is installed by this package.
 

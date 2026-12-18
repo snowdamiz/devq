@@ -425,6 +425,7 @@ struct WorkerRow: View {
 
 struct Workers: View {
   @ObservedObject var model: Dashboard
+  @Environment(\.colorScheme) private var scheme
   var snap: Snapshot { model.current }
   var groups: [[Worker]] {
     [snap.jobs, snap.waiting, snap.others]
@@ -453,7 +454,23 @@ struct Workers: View {
           }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
           if k < 2 { Spacer() }
         }
-      }.overlay(alignment: .bottom) { Divider().opacity(0.55) }
+        if let count = snap.completedPerMinute {
+          Spacer(minLength: 6)
+          HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+              .foregroundStyle(scheme == .dark ? mint : Color(red: 0.05, green: 0.52, blue: 0.40))
+            ViewThatFits(in: .horizontal) {
+              Text("\(count) jobs/min").fixedSize()
+              Text("\(count)/min")
+            }
+          }
+          .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+          .foregroundStyle(.secondary).lineLimit(1).padding(.bottom, 10)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("\(count) managed jobs finished in the last minute")
+          .help("Managed workers that exited in the last 60 seconds, including failures. Resets when the controller restarts.")
+        }
+      }.lineLimit(1).overlay(alignment: .bottom) { Divider().opacity(0.55) }
       if groups[model.tab].isEmpty {
         VStack(spacing: 7) {
           Image(systemName: model.tab == 1 ? "checkmark.circle" : "moon.zzz")

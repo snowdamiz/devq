@@ -149,10 +149,19 @@ static void test_exit_after_snapshot(void) {
   procs = &entry;
   count = pidmap[pid] = 1;
   jobs[0] = (Job){.pid = pid, .birth = birthof(&b), .key = 43, .active = true,
-                  .learnable = true, .last = 100, .started = 95, .peakCPU = .8};
+                  .learnable = true, .managed = true, .last = 100, .started = 95, .peakCPU = .8};
   nj = 1;
   collect();
   assert(nj == 0 && pattern(43) && pattern(43)->runs == 1);
+  collect();
+  uint64_t t = completion_second();
+  assert(completed_minute(t, 0) == 1);
+  assert(completed_minute(t + 61, 2) == 2);
+  assert(completed_minute(t + 61, 3) == 5);
+  assert(completed_minute(t + 120, 1) == 6);
+  assert(completed_minute(t + 121, 0) == 1);
+  assert(completed_minute(t + 181, 0) == 0);
+  puts("PASS rolling exit count expires at 60 seconds without double counting");
   procs = NULL;
   count = pidmap[pid] = 0;
   puts("PASS learning retained for a worker that exits between snapshot and inspection");
@@ -743,6 +752,15 @@ int main(void) {
   char *two[] = {"x", "kernel.test", "--token", "OTHER"};
   assert(signature("x", 4, one) == signature("x", 4, two));
   assert(signature("y", 4, one) != signature("x", 4, two));
+  int cwd = open(".", O_RDONLY);
+  uint64_t here = local_key(getpid(), signature("x", 4, one));
+  assert(cwd >= 0 && here && here == local_key(getpid(), signature("x", 4, two)));
+  assert(chdir("/tmp") == 0);
+  uint64_t elsewhere = local_key(getpid(), signature("x", 4, one));
+  assert(elsewhere && elsewhere != here && fchdir(cwd) == 0);
+  close(cwd);
+  assert(local_key(getpid(), signature("x", 4, one)) == here);
+  puts("PASS same command in separate working directories gets independent forecasts");
   Job s = {.key = 42,
            .active = true,
            .learnable = true,

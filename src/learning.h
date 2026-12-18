@@ -50,6 +50,18 @@ static uint64_t signature(const char *exe, int ac, char **av) {
   memset_s(shape, sizeof(shape), 0, sizeof(shape));
   return key;
 }
+/* Bind the shape to the directory at discovery, including across renames.
+   Missing metadata must never turn into a shared, account-wide prediction. */
+static uint64_t local_key(pid_t pid, uint64_t shape) {
+  struct proc_vnodepathinfo info;
+  if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) != sizeof(info))
+    return 0;
+  const struct vinfo_stat *dir = &info.pvi_cdir.vip_vi.vi_stat;
+  if (!dir->vst_ino)
+    return 0;
+  uint64_t scope[] = {shape, dir->vst_dev, dir->vst_ino};
+  return tag(scope, sizeof(scope));
+}
 static Pattern *pattern(uint64_t key) {
   for (int i = 0; i < nPatterns; i++)
     if (patterns[i].key == key)

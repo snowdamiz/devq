@@ -125,7 +125,7 @@ struct Tuning: View {
           .disabled(!valid || !changed || !model.current.online)
           .opacity(valid && changed && model.current.online ? 1 : 0.42)
       }.frame(height: 36)
-        .padding(.leading, model.floating ? 15 : 0)
+        .offset(y: model.floating ? 9 : 0)
       HStack(spacing: 2) {
         ForEach([false, true], id: \.self) { option in
           let chosen = option == model.manual
@@ -257,7 +257,7 @@ struct PopoverView: View {
           width: 24, height: 24)
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More options")
     }
-    .padding(.leading, model.floating ? 15 : 0)
+    .offset(y: model.floating ? 9 : 0)
   }
   var overview: some View {
     VStack(spacing: 0) {
@@ -322,7 +322,7 @@ struct PopoverView: View {
               .foregroundStyle(.secondary)
               .frame(width: 24, height: 24).contentShape(Circle())
           }.buttonStyle(.plain).help("Close widget").accessibilityLabel("Close widget")
-            .keyboardShortcut("w").padding(7).transition(.opacity)
+            .keyboardShortcut("w").padding(.leading, 6).padding(.top, 4).transition(.opacity)
         }
       }
       .background {

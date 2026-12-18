@@ -234,7 +234,8 @@ static bool identify(Job *j, const char *path, bool browser) {
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
-  j->detachedTest = complete && test_command(j->exe, ac, av);
+  j->testRunner = test_command(j->exe, ac, av);
+  j->detachedTest = complete && j->testRunner;
   if (EQ(j->exe, "git")) {
     enum GitMode mode = git_mode(ac, av);
     ok = ok && mode != GIT_SKIP && EQ(base(av[0]), "git");
@@ -242,7 +243,7 @@ static bool identify(Job *j, const char *path, bool browser) {
   }
   if (ok) {
     j->image = tag(path, strlen(path));
-    j->key = signature(j->exe, ac, av);
+    j->key = local_key(j->pid, signature(j->exe, ac, av));
   }
   memset_s(buf, sizeof(buf), 0, len);
   return ok;

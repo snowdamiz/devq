@@ -31,7 +31,7 @@
 #define EQ(a, b) (strcmp((a), (b)) == 0)
 #define HAS(a, b) (strstr((a), (b)) != NULL)
 #define MAXJ 4096
-#define MAXP 1024
+#define MAXP 4096
 #define OBSERVE 1.5
 enum Delay {
   READY,
@@ -93,7 +93,7 @@ typedef struct {
   int position;
   unsigned predictionRevision;
   uint64_t ticket, fillThrough;
-  bool launch, gitLaunch, detachedTest, gitReader;
+  bool launch, gitLaunch, detachedTest, testRunner, sessionLeader, gitReader, managed;
   int stream;
   bool eligible, held, active, observing, child, waitingChild, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted, probe;

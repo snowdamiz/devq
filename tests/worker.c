@@ -10,18 +10,48 @@
 #include <stdint.h>
 
 int main(int argc, char **argv) {
+  if (argc >= 4 && !strcmp(argv[1], "test") && !strcmp(argv[3], "deadline")) {
+    if (getchar() != 'g')
+      return 1;
+    for (int i = 0; i < 4; i++) {
+      pid_t child = fork();
+      if (child < 0)
+        return 2;
+      if (child == 0) {
+        execl("./bun.native", "bun.native", "--no-env-file", "--eval", "deadline", NULL);
+        _exit(3);
+      }
+      printf("%d\n", child);
+    }
+    fflush(stdout);
+    for (int i = 0; i < 4; i++) {
+      int status;
+      if (wait(&status) < 0 || status)
+        return 4;
+    }
+    return 0;
+  }
+  int timed = argc == 4 && !strcmp(argv[2], "--eval") && !strcmp(argv[3], "deadline");
   if (argc > 1 && !strcmp(argv[1], "cpu")) {
     volatile uint64_t work = 1;
     while (1)
       work = work * 1664525 + 1013904223;
   }
-  if (argc > 1 && !strcmp(argv[1], "memory")) {
+  if (timed || (argc > 1 && !strcmp(argv[1], "memory"))) {
     size_t len = 48 * 1024 * 1024;
     volatile unsigned char *heap = malloc(len);
     if (!heap)
       return 2;
     for (size_t i = 0; i < len; i += 4096)
       heap[i] = (unsigned char)(i / 4096);
+  }
+  if (timed) {
+    for (int i = 0; i < 1000; i++) {
+      if (!access("complete", F_OK))
+        return 0;
+      usleep(20000);
+    }
+    return 5;
   }
   if (argc > 1 && !strcmp(argv[1], "socket")) {
     int s = socket(AF_INET, SOCK_STREAM, 0);

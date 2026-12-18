@@ -121,7 +121,7 @@ static bool can_park(Job *j) {
   if (j->gitReader || j->detachedTest) {
     Job current = *j;
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
+    if (!j->key || proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
         current.key != j->key || current.detachedTest != j->detachedTest ||
         current.gitReader != j->gitReader)
       return false;
@@ -242,6 +242,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->priorityOnly = s != BATCH;
     j->observing = !(j->learned || j->seeded);
   }
+  j->sessionLeader = session;
   struct rusage_info_v2 r = {0};
   if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) != 0) {
     if (old && j->held) {
@@ -283,6 +284,27 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
       j->priorityOnly = true;
   }
   return true;
+}
+/* One bin per second, including sleep. Count observed exits, never grants. */
+static struct {
+  uint64_t second;
+  unsigned count;
+} completions[60];
+static uint64_t completion_second(void) {
+  return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000;
+}
+static unsigned completed_minute(uint64_t second, unsigned add) {
+  size_t slot = second % COUNT(completions);
+  if (completions[slot].second != second) {
+    completions[slot].second = second;
+    completions[slot].count = 0;
+  }
+  completions[slot].count += add;
+  unsigned total = 0;
+  for (size_t i = 0; i < COUNT(completions); i++)
+    if (second - completions[i].second < COUNT(completions))
+      total += completions[i].count;
+  return total;
 }
 static void collect(void) {
   collect_browsers();
@@ -327,6 +349,7 @@ static void collect(void) {
     }
   }
   bool dirty = false;
+  unsigned exits = 0;
   for (int i = 0; i < np; i++)
     if (!prev[i].seen) {
       Job *j = prev + i;
@@ -334,14 +357,18 @@ static void collect(void) {
         if (!release(j))
           jobs[nj++] = *j;
         dirty = true;
-      } else if (j->active && j->learnable) {
+      } else if (j->active && (j->learnable || j->managed)) {
         /* A worker can exit after the snapshot but before inspection.
            Only count a missed live entry if its original process is gone. */
         struct kinfo_proc *p = lookup(j->pid);
-        if (!p || p->kp_proc.p_stat == SZOMB || process_state(j->pid, j->birth) == GONE)
+        if (!p || p->kp_proc.p_stat == SZOMB || process_state(j->pid, j->birth) == GONE) {
+          exits += j->managed;
           finish(j);
+        }
       }
     }
+  if (exits)
+    completed_minute(completion_second(), exits);
   if (dirty || journalDirty)
     journal();
   for (int i = 0; i < nj; i++)
@@ -358,6 +385,13 @@ static void collect(void) {
     pid_t pp = j->ppid;
     for (int depth = 0; depth < 48 && pp > 1; depth++) {
       Job *parent = find(jobs, nj, pp);
+      /* A running test owns its children's wall-clock deadlines. Queue the
+         runner, never freeze its attached helpers while its clock advances.
+         Independent sessions and nested test suites keep their own tickets. */
+      if (depth == 0 && parent && parent->testRunner && !j->testRunner && !j->sessionLeader) {
+        j->guarded = j->priorityOnly = true;
+        j->eligible = j->learnable = false;
+      }
       if (parent && j->held && !j->pending && j->last == now)
         parent->waitingChild = true;
       if (parent && parent->material && !parent->priorityOnly) {
@@ -784,6 +818,7 @@ static void schedule(Meter m) {
       observeUntil = now + OBSERVE;
     j->active = true;
     j->admitted = lastAdmission = now;
+    j->managed = !dry && !j->launch && !j->guarded;
     admitted++;
     n++;
     used += extra;

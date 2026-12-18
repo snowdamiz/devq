@@ -34,6 +34,12 @@ import Foundation
       43313  accounted       0.65    128  sample       0M  browser
       """
     let s = Snapshot(input)
+    precondition(s.completedPerMinute == nil)
+    func rate(_ text: String) -> Int? {
+      Snapshot(input.replacingOccurrences(of: "Released 0", with: "Released 7   Completed/min \(text)")).completedPerMinute
+    }
+    precondition(rate("0") == 0 && rate("123") == 123 && rate("-1") == nil && rate("?") == nil)
+    print("PASS completed jobs per minute distinguish zero, missing and invalid data")
     precondition(s.online && s.cores == 8 && s.ram == 16 && s.cpu == 93.7 && s.swap == 0.2)
     precondition(s.budget == 9.9 && s.learned == 8 && s.lag == 2.8 && s.pressure == 1)
     precondition(s.running.count == 1 && s.observed.count == 1 && s.waiting.count == 1)

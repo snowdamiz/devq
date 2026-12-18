@@ -146,12 +146,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   // Snapshot the real hosting view only. No desktop capture or fixture data.
   func capture(_ folder: URL, step: Int) {
-    let names = ["overview", "tuning", "light"]
-    if step == 1 {
+    let names = ["overview", "widget", "tuning", "light"]
+    model.floating = step == 1
+    if step == 2 {
       model.edit()
       model.manual = true
     }
-    if step == 2 {
+    if step == 3 {
       model.editing = false
       let light = NSAppearance(named: .aqua)
       NSApp.appearance = light
@@ -180,7 +181,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSLog("%@", error.localizedDescription)
         exit(4)
       }
-      if step == 2 { exit(0) }
+      if step + 1 == names.count { exit(0) }
       self.capture(folder, step: step + 1)
     }
   }

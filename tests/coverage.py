@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-coverage-') as tmp:
     work = state / 'bin'
     work.mkdir()
     bun, git = work / 'bun', work / 'git'
-    for exe in [bun, git]:
+    for exe in [bun, git, work / 'bun.native']:
         shutil.copy2(root / 'build/worker', exe)
     (state / 'profiles').write_text('bun 64 1\ngit 64 1\n')
     pressure(4)
@@ -132,6 +132,31 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-coverage-') as tmp:
         expect()
         assert (work / 'invoked').read_text() == 'fetch\n'
         print('PASS cancelled Git request never starts', flush=True)
+
+        runner = sp.Popen([bun, 'test', '--isolate', 'deadline'], cwd=work, start_new_session=True,
+                          stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+        children.append(runner)
+        expect(runner.pid)
+        pressure(1)
+        wait(lambda: f'{runner.pid}  running ' in status())
+        pressure(4)
+        wait(lambda: 'VM pressure 4' in status())
+        runner.stdin.write('g')
+        runner.stdin.flush()
+        helpers = [int(runner.stdout.readline()) for _ in range(4)]
+        peer = start(bun, '--no-env-file', '--eval', 'unrelated')
+        wait(lambda: f'{peer.pid}  waiting ' in status() and
+             all(f'{pid}  accounted ' in status() for pid in helpers))
+        expect(peer.pid)
+        (work / 'complete').touch()
+        assert runner.wait(timeout=4) == 0
+        print('PASS queued test runs four timed children together while an unrelated job waits', flush=True)
+        wait(lambda: 'Completed/min 1\n' in status())
+        peer.kill()
+        peer.wait(timeout=3)
+        expect()
+        assert 'Completed/min 1\n' in status()
+        print('PASS one worker exit counted, helper exits and queued cancellations excluded', flush=True)
     finally:
         if daemon.poll() is None:
             daemon.terminate()
