@@ -86,12 +86,18 @@ struct JevBook: Codable {
     }
   }
 
-  func passiveAnswer(_ fingerprint: String, now: Int) -> Entry? {
-    func matches(_ entry: Entry) -> Bool {
-      entry.passiveInput == fingerprint && entry.expires > now &&
-        (entry.kind == .uncertain || entry.kind == .other)
+  // Only protective and uncertain answers may be copied between keys.
+  // Build once per pass so a long queue never needs a scan limit.
+  func passiveAnswers(now: Int) -> [String: Entry] {
+    var result = [String: Entry]()
+    for source in [entries, displaced] {
+      for entry in source.values {
+        guard let input = entry.passiveInput, entry.expires > now,
+              entry.kind == .uncertain || entry.kind == .other else { continue }
+        if result[input] == nil { result[input] = entry }
+      }
     }
-    return entries.values.first(where: matches) ?? displaced.values.first(where: matches)
+    return result
   }
 
   var roles: String {
@@ -115,12 +121,13 @@ actor JevLearning {
   typealias Classify = (JevState, String) async throws -> JevResult
   private let directory: URL
   private let classify: Classify
+  private let reviewParent: Classify?
   private let readKey: () throws -> String
   private let saveKey: (String) throws -> Void
   private let deleteKey: () throws -> Void
   private var book = JevBook()
   private var key: String?
-  private var pending = [String: JevState]()
+  private var pending = [String: Request]()
   private var order = [String]()
   private var liveTurns = 0
   private var retry = 0, failures = 0, generation = 0
@@ -136,12 +143,14 @@ actor JevLearning {
   private var status = JevStatus()
 
   init(directory: URL, lanes: Int = 1, classify: @escaping Classify = JevAPI.classify,
+       reviewParent: Classify? = nil,
        readKey: @escaping () throws -> String = JevKey.local.read,
        saveKey: @escaping (String) throws -> Void = JevKey.local.save,
        deleteKey: @escaping () throws -> Void = JevKey.local.remove) {
     self.directory = directory
     self.lanes = min(Self.maximumReviews, max(1, lanes))
     self.classify = classify
+    self.reviewParent = reviewParent
     self.readKey = readKey
     self.saveKey = saveKey
     self.deleteKey = deleteKey
@@ -327,7 +336,9 @@ actor JevLearning {
         guard order.count < JevBook.capacity else { continue }
         order.append(id)
       }
-      pending[id] = state
+      if pending[id]?.state != state {
+        pending[id] = Request(state: state, fingerprint: state.fingerprint)
+      }
     }
     return (recent, fresh)
   }
@@ -344,12 +355,15 @@ actor JevLearning {
     let reason = (error as? JevError) ?? (error is URLError ? .unavailable : .storage)
     // A bad answer affects only this input. Give transient network
     // errors a short local retry, then back off a sustained outage.
-    if let input, reason == .format || reason == .unavailable {
-      if cooldown.count < JevBook.capacity {
-        cooldown[input] = now + (reason == .format ? 300 : 2)
-        transportFailures += 1
-        if transportFailures < 3 { return }
-      }
+    if let input, reason == .format {
+      cooldown[input] = now + 300
+      return
+    }
+    if let input, reason == .unavailable {
+      cooldown[input] = now + 2
+      transportFailures += 1
+      // Concurrent failures during one outage are one backoff interval.
+      if transportFailures < 3 || now < retry { return }
     }
     failures = min(failures + 1, 8)
     let deadline: Int
@@ -367,7 +381,7 @@ actor JevLearning {
 
   private func accept(_ state: JevState, cached: JevBook.Entry? = nil, answer: JevResult? = nil,
                       fingerprint: String, recent: Set<String>, now: Int) {
-    let matches = order.filter { pending[$0] == state }
+    let matches = order.filter { pending[$0]?.state == state }
     if let cached {
       book.store(cached, for: matches, live: recent, now: now)
     } else if let answer {
@@ -375,6 +389,32 @@ actor JevLearning {
     }
     for match in matches { pending.removeValue(forKey: match) }
     order.removeAll { pending[$0] == nil }
+  }
+
+  private func canReview(_ state: JevState, session: Int) -> Bool {
+    !Task.isCancelled && generation == session && status.enabled && exists("enabled-v4") &&
+      (state.context == nil || exists("context-v1"))
+  }
+
+  private func review(_ request: Request, key: String, session: Int, now: Int) async throws -> JevResult {
+    let state = request.state
+    guard canReview(state, session: session) else { throw CancellationError() }
+    let first = try await classify(state, key)
+    // One refinement within the same lane and original review window.
+    // Use the same evidence. Only Jev can supply a role on either pass.
+    guard first.kind == .uncertain, state.context?.childExecutables.isEmpty == false,
+          let reviewParent, canReview(state, session: session), now >= retry else { return first }
+    book.tokens += first.tokens
+    try recordAttempt()
+    do {
+      return try await reviewParent(state, key)
+    } catch {
+      guard canReview(state, session: session) else { throw error }
+      failure(error, now: now, input: request.fingerprint)
+      // The first reply was already billed. Cache the unresolved answer
+      // instead of paying for the first request again on every poll.
+      return JevResult(kind: .uncertain, confidence: first.confidence, tokens: 0)
+    }
   }
 
   func poll() async -> JevStatus {
@@ -403,48 +443,55 @@ actor JevLearning {
     if !refresh && order.isEmpty && retry == 0 { return status }
     guard !busy else { return snapshot() }
     if !exists("context-v1") {
-      order.removeAll { pending[$0]?.context != nil }
-      pending = pending.filter { $0.value.context == nil }
+      order.removeAll { pending[$0]?.state.context != nil }
+      pending = pending.filter { $0.value.state.context == nil }
     }
     let session = generation
     var batch = [Request]()
     let available = now >= retry ? lanes - inFlight.count : 0
     // Resolve cached answers independently of the network. A hit needs
     // neither a free request slot nor permission to retry the provider.
-    var deferred = Set<String>()
-    let atCapacity = recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
-      recent.isSuperset(of: book.entries.keys)
-    if atCapacity && !order.isEmpty {
+    func full() -> Bool {
+      recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
+        recent.isSuperset(of: book.entries.keys)
+    }
+    if full() && !order.isEmpty {
       status.message = "All cache slots are in use"
       return snapshot()
     }
-    // Bound local work per pass while still considering a fresh launch
-    // behind a large backlog. A hit never consumes a network slot.
     var localHits = 0
-    while localHits < 48 {
-      let ready = order.filter { id in
-        guard !deferred.contains(id), let state = pending[id] else { return false }
-        return !inFlight.contains(state) && !batch.contains { $0.state == state }
-      }
-      let live = liveTurns < 3 ? (ready.first(where: fresh.contains) ?? ready.first(where: recent.contains)) : nil
-      guard let id = live ?? ready.first, let state = pending[id] else { break }
-      let fingerprint = state.fingerprint
+    var ready = [String]()
+    var deferred = 0
+    var passive: [String: JevBook.Entry]?
+    for id in order {
+      guard let request = pending[id], !inFlight.contains(request.state) else { continue }
       if let old = book.displaced[id], old.expires > now {
+        guard localHits < 48 else { continue }
         book.store(old, for: [id], live: recent, now: now)
         pending.removeValue(forKey: id)
-        order.removeAll { $0 == id }
         localHits += 1
-      } else if let passive = book.passiveAnswer(fingerprint, now: now) {
-        accept(state, cached: passive, fingerprint: fingerprint, recent: recent, now: now)
-        localHits += 1
-      } else if cooldown[fingerprint] != nil || batch.count >= available {
-        deferred.insert(id)
-        if deferred.count >= 64 { break }
       } else {
-        // Reserve every fourth start for the oldest pending input.
-        liveTurns = live == nil ? 0 : liveTurns + 1
-        batch.append(Request(state: state, fingerprint: fingerprint))
+        if passive == nil { passive = book.passiveAnswers(now: now) }
+        if let cached = passive?[request.fingerprint] {
+          guard localHits < 48 else { continue }
+          accept(request.state, cached: cached, fingerprint: request.fingerprint, recent: recent, now: now)
+          localHits += 1
+        } else if cooldown[request.fingerprint] != nil {
+          deferred += 1
+        } else if available > 0 {
+          ready.append(id)
+        }
       }
+    }
+    if localHits > 0 { order.removeAll { pending[$0] == nil } }
+    // Only paid requests consume a turn. Reserve every fourth start for
+    // the oldest input, even during a continuous stream of new launches.
+    while batch.count < available && !ready.isEmpty && !full() {
+      let live = liveTurns < 3 ? (ready.first(where: fresh.contains) ?? ready.first(where: recent.contains)) : nil
+      guard let id = live ?? ready.first, let request = pending[id] else { break }
+      liveTurns = live == nil ? 0 : liveTurns + 1
+      batch.append(request)
+      ready.removeAll { pending[$0]?.state == request.state }
     }
     let dirty = localHits > 0
     do {
@@ -456,40 +503,37 @@ actor JevLearning {
       return snapshot()
     }
     inFlight += batch.map(\.state)
-    let classify = self.classify
-    let enabled = file("enabled-v4"), context = file("context-v1")
+    let started = ProcessInfo.processInfo.systemUptime
     await withTaskGroup(of: (Request, Result<JevResult, Error>).self) { group in
       for request in batch {
         group.addTask {
           do {
-            try Task.checkCancellation()
-            guard FileManager.default.fileExists(atPath: enabled.path),
-                  request.state.context == nil || FileManager.default.fileExists(atPath: context.path)
-            else { throw CancellationError() }
-            return (request, .success(try await classify(request.state, key)))
+            let answer = try await self.review(request, key: key, session: session, now: now)
+            return (request, .success(answer))
           } catch { return (request, .failure(error)) }
         }
       }
       for await (request, result) in group {
         guard generation == session else { continue }
         inFlight.removeAll { $0 == request.state }
-        guard !Task.isCancelled, exists("enabled-v4"), request.state.context == nil || exists("context-v1") else { continue }
+        guard canReview(request.state, session: session) else { continue }
+        let received = now + Int(ProcessInfo.processInfo.systemUptime - started)
         do {
           let answer = try result.get()
-          let (current, _) = ingest(now: now)
-          accept(request.state, answer: answer, fingerprint: request.fingerprint, recent: current, now: now)
+          let (current, _) = ingest(now: received)
+          accept(request.state, answer: answer, fingerprint: request.fingerprint, recent: current, now: received)
           try saveBook()
           // A concurrent successful reply must never undo a rate limit.
           transportFailures = 0
           if retry <= now { failures = 0; retry = 0 }
-        } catch { failure(error, now: now, input: request.fingerprint) }
+        } catch { failure(error, now: received, input: request.fingerprint) }
       }
     }
     guard generation == session else { return status }
     if order.isEmpty { liveTurns = 0 }
     if retry == 0 {
       status.message = order.isEmpty ? "Watching all processes" :
-        (!cooldown.isEmpty && deferred.count == order.count ? "Retrying incomplete reviews later" : "Classifying processes")
+        (deferred == order.count ? "Retrying incomplete reviews later" : "Classifying processes")
     }
     return snapshot()
   }

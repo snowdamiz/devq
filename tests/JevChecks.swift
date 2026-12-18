@@ -78,6 +78,106 @@ struct JevChecks {
     print("PASS cached answers continue during global rate limits without a provider request")
   }
 
+  static func testReviewBurst(_ root: URL) async throws {
+    let dir = root.appendingPathComponent("review-burst")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    try Data().write(to: dir.appendingPathComponent("jev-enabled-v4"))
+    let client = JevLearning(directory: dir, lanes: JevLearning.maximumReviews, classify: { state, _ in
+      if state.executable.hasPrefix("bad") { throw JevError.format }
+      if state.executable == "limit" { throw JevError.busy }
+      return JevResult(kind: state.executable == "cached" ? .other : .build, confidence: 0.97, tokens: 13)
+    }, readKey: { "fixture" })
+    _ = await client.start()
+    let now = Int(Date().timeIntervalSince1970)
+    var names = [String]()
+    func add(_ more: [String]) throws {
+      names += more
+      let rows = names.enumerated().map { index, name in
+        "\(String(format: "%016x", index + 1))\t\(name)\tparent\t00000\t1"
+      }
+      try Data(rows.joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("jev-inbox-v4"), options: .atomic)
+    }
+    try add((1...6).map { "bad\($0)" })
+    _ = await client.tick(now: now)
+    try add(["fresh", "cached", "bad1"])
+    let fast = await client.tick(now: now + 1)
+    precondition(fast.calls == 8 && fast.development == 1 && fast.protected == 1 && fast.pending == 7)
+    print("PASS six malformed answers cannot block fresh launches or duplicate retries")
+    try add(["limit"])
+    _ = await client.tick(now: now + 2)
+    try add((1...80).map { "waiting\($0)" } + ["cached"])
+    let held = await client.tick(now: now + 3)
+    precondition(held.calls == 9 && held.protected == 2 && held.development == 1)
+    precondition(held.message == JevError.busy.rawValue)
+    print("PASS cache hits behind 80 misses complete during account backoff without using the network")
+
+    let offlineDir = root.appendingPathComponent("offline")
+    try FileManager.default.createDirectory(at: offlineDir, withIntermediateDirectories: false)
+    try Data().write(to: offlineDir.appendingPathComponent("jev-enabled-v4"))
+    let outage = JevLearning(directory: offlineDir, lanes: JevLearning.maximumReviews, classify: { state, _ in
+      if state.executable.hasPrefix("offline") { throw JevError.unavailable }
+      return JevResult(kind: .build, confidence: 0.97, tokens: 10)
+    }, readKey: { "fixture" })
+    _ = await outage.start()
+    let rows = (1...6).map { "123456789012345\($0)\toffline\($0)\tparent\t00000\t1" }
+    let outageFeed = offlineDir.appendingPathComponent("jev-inbox-v4")
+    try Data(rows.joined(separator: "\n").utf8).write(to: outageFeed)
+    let failed = await outage.tick(now: now + 65)
+    precondition(failed.calls == 6 && failed.known == 0)
+    try Data("1234567890123457\tfreshAfterOutage\tparent\t00000\t1".utf8).write(to: outageFeed)
+    let stopped = await outage.tick(now: now + 66)
+    precondition(stopped.calls == failed.calls)
+    let recovered = await outage.tick(now: now + 67)
+    precondition(recovered.calls > failed.calls && recovered.development == 1)
+    print("PASS one shared network outage backs off once across all six lanes")
+  }
+
+  static func testParentReview(_ root: URL) async throws {
+    let dir = root.appendingPathComponent("parents")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    func file(_ name: String) -> URL { dir.appendingPathComponent("jev-" + name) }
+    for name in ["enabled-v4", "context-v1"] { try Data().write(to: file(name)) }
+    let client = JevLearning(directory: dir, lanes: 6, classify: { state, _ in
+      let known = state.executable == "service"
+      return JevResult(kind: known ? .other : .uncertain, confidence: known ? 0.98 : 0.51, tokens: 11)
+    }, reviewParent: { state, _ in
+      precondition(state.context?.childExecutables == ["helper"])
+      switch state.executable {
+      case "driver": return JevResult(kind: .build, confidence: 0.98, tokens: 17)
+      case "unresolved": return JevResult(kind: .uncertain, confidence: 0.42, tokens: 17)
+      case "limited": throw JevError.busy
+      default: preconditionFailure("only unresolved parents qualify")
+      }
+    }, readKey: { "fixture" })
+    _ = await client.start()
+    func row(_ id: Int, _ tool: String, _ child: String = "helper") -> String {
+      "\(String(format: "%016x", id))\t\(tool)\truntime\t00110\t1\targv1\tscript.mjs\t\t010000\t\(child)\tparent"
+    }
+    let rows = [row(1, "driver"), row(2, "driver"), row(3, "service"), row(4, "leaf", ""), row(5, "unresolved")]
+    try Data(rows.joined(separator: "\n").utf8).write(to: file("inbox-v4"))
+    let result = await client.poll()
+    precondition(result.calls == 6 && result.tokens == 78 && result.known == 5)
+    precondition(result.development == 2 && result.protected == 1 && result.uncertain == 2)
+    let hit = await client.poll()
+    precondition(hit == result)
+    let state = JevState.parse(Substring(rows[0]))!.1
+    func body(_ refine: Bool) throws -> NSDictionary {
+      let request = try JevAPI.request(state, key: "fixture", reviewParent: refine)
+      return try JSONSerialization.jsonObject(with: request.httpBody!) as! NSDictionary
+    }
+    let first = try body(false), second = try body(true)
+    precondition((first["state"] as! NSDictionary).isEqual(second["state"] as! NSDictionary))
+    precondition(!(first["questions"] as! NSDictionary).isEqual(second["questions"] as! NSDictionary))
+    print("PASS only unresolved parents get one follow-up, sharing the same evidence, lane and billed results")
+    try Data(row(6, "limited").utf8).write(to: file("inbox-v4"))
+    let failed = await client.poll()
+    precondition(failed.calls == 8 && failed.tokens == 89 && failed.uncertain == 3)
+    precondition(failed.message == JevError.busy.rawValue)
+    let waiting = await client.poll()
+    precondition(waiting.calls == 8 && waiting.pending == 0)
+    print("PASS failed parent review retains the first uncertain answer, billing and provider backoff")
+  }
+
   static func testLanes(_ root: URL) async throws {
     let dir = root.appendingPathComponent("lanes")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -247,7 +347,15 @@ struct JevChecks {
     precondition(runnerStates[1].context?.command.contains("--watch") == true)
     precondition(runnerStates[2].context?.command == "node vite --host")
     print("PASS busy script runner, watch mode and server retain distinct evidence with the same helper")
-    for row in [generic, service, app, module, terminal, script, watch, server] {
+    let driver = "\(id)\tnode\tnode\t00110\t1\targv1\tcapture.mjs batch\t\t010000\tGoogle Chrome\tbun"
+    let listener = driver.replacingOccurrences(of: "batch", with: "--stdio")
+    let browser = "\(id)\tGoogle Chrome\tnode\t01111\t1\targv1\t--headless --remote-debugging-pipe\t\t010000\tGoogle Chrome Helper\tnode"
+    let tasks = [driver, listener, browser].map { JevState.parse(Substring($0))!.1 }
+    precondition(Set(tasks.map(\.fingerprint)).count == 3)
+    precondition(tasks[0].context?.childExecutables == [tasks[2].executable])
+    precondition(tasks[1].context?.command.contains("--stdio") == true)
+    print("PASS browser driver, persistent service and engine provide distinct evidence to one Jev question")
+    for row in [generic, service, app, module, terminal, script, watch, server, driver, listener, browser] {
       let rich = JevState.parse(Substring(row))!.1
       let request = try JevAPI.request(rich, key: "fixture-value")
       let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
@@ -304,6 +412,8 @@ struct JevChecks {
     try await testPrivateFile(dir)
     try await testLanes(dir)
     try await testIsolation(dir)
+    try await testReviewBurst(dir)
+    try await testParentReview(dir)
     let mock = Fake()
     let worker = mock.worker(dir)
     let t = Int(Date().timeIntervalSince1970)
