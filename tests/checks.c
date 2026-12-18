@@ -737,6 +737,18 @@ static void test_roles(void) {
   assert(!ambiguous(&j) && !jev_discover(&j, false));
   char *module[] = {"python3", "-m", "pytest"};
   assert(EQ(operation(3, module), "test"));
+  char *script[] = {"node", "--enable-source-maps", "/private/node_modules/vitest/run.mjs"};
+  assert(EQ(operation(3, script), "test-script"));
+  script[2] = "scripts/private.ts";
+  assert(EQ(operation(3, script), "project-script"));
+  script[1] = "--token";
+  assert(EQ(operation(3, script), "unknown"));
+  script[1] = "--eval";
+  assert(EQ(operation(3, script), "evaluate"));
+  assert(EQ(script_label("node_modules/tool/cli.js"), "dependency-script"));
+  assert(EQ(script_label("/private/build.ts"), "build-script"));
+  assert(!build_action("build-script")); // a filename alone never authorizes a stop
+  assert(EQ(script_label("/private/main.js"), "script") && !script_label("private"));
   puts("PASS role evidence, new behavior keys, browser boundary and local exemptions");
 
   // Model an already screened, headless leaf with valid file descriptors.

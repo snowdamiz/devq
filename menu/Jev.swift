@@ -7,8 +7,11 @@ struct JevState: Encodable, Equatable {
 
   static let tools = Set("""
     bun node deno tsgo tsc go cargo rustc javac java gradle swift swiftc swift-frontend xcodebuild clang clang++ ld git cmake python python3 pytest ruby rspec dotnet esbuild vite webpack eslint biome ffmpeg gcc g++ zig docker wasm-opt browser other
-    """.split(separator: " ").map(String.init))
-  static let operations = Set("build test check compile lint install fetch clone run bundle typecheck format link evaluate script module unknown".split(separator: " ").map(String.init))
+    """.split(whereSeparator: \.isWhitespace).map(String.init))
+  static let operations = Set("""
+    build test check compile lint install fetch clone run bundle typecheck format link evaluate script module unknown
+    test-script build-script lint-script automation-script project-script dependency-script
+    """.split(whereSeparator: \.isWhitespace).map(String.init))
 
   var valid: Bool {
     Self.tools.contains(tool) && Self.operations.contains(operation) &&
@@ -19,7 +22,7 @@ struct JevState: Encodable, Equatable {
   }
 
   static func parse(_ line: Substring) -> (String, Self)? {
-    let c = line.split(separator: " ").map(String.init)
+    let c = line.split(whereSeparator: \.isWhitespace).map(String.init)
     guard c.count == 7, c[0].utf8.count == 16, c[0] != "0000000000000000",
           c[0].allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
     let state = Self(tool: c[1], operation: c[2], parent: c[3], launch: c[4], origin: c[5], behavior: c[6])
@@ -60,14 +63,15 @@ struct JevAPI {
   private struct Question: Encodable {
     let type = "choice"
     let instructions = """
-      Identify the primary purpose of this noninteractive process. Labels are categories, not names.
-      Use ancestry, origin and behavior together. A runtime or agent ancestor alone is weak evidence.
-      Choose uncertain if purpose is unclear.
+      Classify the purpose of a headless process. Wrapper means an explicit DevQ batch launch.
+      Agent means a coding agent ancestor. A builder parent runs development tasks.
+      Script labels describe the entry point. Network means an open socket, possibly IPC.
+      A runtime alone is weak evidence. Choose uncertain if the broad purpose is unclear.
       """
     let criteria = [
       "build": "Finite build, test, compilation, type check or lint job.",
       "browser": "Browser automation for development or testing.",
-      "worker": "Other finite background development work, such as a packaging or code generation job.",
+      "worker": "Background development task or helper, including project scripts whose exact job is unknown.",
       "server": "Long-running development server, watcher or persistent service for a project.",
       "session": "Interactive user session, coding agent, editor or essential helper for a live session.",
       "personal": "Ordinary personal application or its background helper, unrelated to development.",

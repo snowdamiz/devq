@@ -20,6 +20,10 @@ struct JevChecks {
     let id = "123456789abcdef0"
     let sample = "123456789abcdef0 bun run agent agent project children"
     let (_, state) = JevState.parse(Substring(sample))!
+    for op in ["test-script", "build-script", "lint-script", "automation-script", "project-script", "dependency-script"] {
+      let line = "\(id) node \(op) runtime wrapper standalone leaf"
+      precondition(JevState.parse(Substring(line))?.1.operation == op)
+    }
     for line in ["\(id) private run agent agent project children", "\(id) bun project-name agent agent project children",
                  "\(id) bun run agent agent /private/path leaf", "\(id) bun run agent agent project children extra"] {
       precondition(JevState.parse(Substring(line)) == nil)

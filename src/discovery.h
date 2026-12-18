@@ -196,9 +196,42 @@ static bool test_command(const char *exe, int ac, char **av) {
   return true;
 }
 /* Only fixed labels can cross the optional classifier boundary. */
+static const char *script_label(const char *path) {
+  const char *name = base(path);
+  const char *ext = strrchr(name, '.');
+  bool script = ext && IS(ext, ".py", ".rb", ".js", ".ts", ".cjs", ".mjs", ".mts", ".tsx");
+  bool package = HAS(path, "/node_modules/") || !strncmp(path, "node_modules/", 13) ||
+                 HAS(path, "/site-packages/");
+  if (!script && !package) return NULL;
+  if (HAS(path, "/vitest/") || HAS(path, "/jest/") || HAS(path, "/@jest/") ||
+      HAS(name, ".test.") || HAS(name, ".spec.") || HAS(path, "/__tests__/") ||
+      IS(name, "test.js", "test.ts", "pytest", "test.py"))
+    return "test-script";
+  if (HAS(path, "/typescript/bin/") || HAS(path, "/webpack/") ||
+      IS(name, "build.ts", "build.js", "build.mjs", "build.py", "tsc.js", "compile.js"))
+    return "build-script";
+  if (HAS(path, "/eslint/") || IS(name, "lint.js", "lint.ts", "lint.mjs"))
+    return "lint-script";
+  if (HAS(path, "/playwright/") || HAS(path, "/puppeteer/")) return "automation-script";
+  if (package) return "dependency-script";
+  if (HAS(path, "/scripts/") || !strncmp(path, "scripts/", 8) || HAS(path, "/tools/"))
+    return "project-script";
+  return "script";
+}
 static const char *operation(int ac, char **av) {
   if (ac < 2)
     return "unknown";
+  // Look only at a runtime entry point. Never search arbitrary option
+  // values, inline code, or arguments passed to the script.
+  if (IS(base(av[0]), "node", "bun", "bun.native", "python", "python3", "ruby", "deno", "tsx")) {
+    int i = EQ(av[1], "run") ? 2 : 1;
+    while (i < ac && IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u"))
+      i++;
+    if (i < ac && av[i][0] != '-') {
+      const char *label = script_label(av[i]);
+      if (label) return label;
+    }
+  }
   static const char *const verbs[] = {"build", "test", "check", "compile", "lint", "install",
                                       "fetch", "clone", "run", "bundle", "typecheck", "format", "link"};
   for (size_t i = 0; i < COUNT(verbs); i++)
@@ -208,8 +241,6 @@ static const char *operation(int ac, char **av) {
     return "evaluate";
   if (ac > 2 && EQ(av[1], "-m"))
     return IS(av[2], "pytest", "unittest") ? "test" : "module";
-  if (strstr(av[1], ".") && IS(strrchr(av[1], '.'), ".py", ".rb", ".js", ".ts", ".cjs", ".mjs"))
-    return "script";
   return "unknown";
 }
 static bool identify(Job *j, const char *path, bool browser) {
