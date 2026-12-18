@@ -49,23 +49,23 @@ DevQ continues reacting to live measurements in both modes. Manual mode saves th
 
 The menu is optional. On an existing DevQ 2 installation, run only `sh menu/install.sh` from this checkout. It builds locally for Apple silicon using the macOS SDK and Swift compiler, ad hoc signs `~/Applications/DevQ.app` and starts it on login via `~/Library/LaunchAgents/local.devq.menu.plist`. No administrator account is needed. The installer refuses to overwrite an existing menu installation. Quitting the menu leaves the queue running. Reopen the menu from Applications. To build without installing, use `sh menu/build.sh`. A separate Codex review schedule is not required or created.
 
-## Jev learning
+## Jev roles
 
-DevQ runs locally by default. To add [TypeSafe’s Jev](https://docs.typesafe.ai/introduction/quickstart), open **… → Jev learning** in the menu, paste a [TypeSafe API key](https://console.typesafe.ai/keys) and choose **Verify and enable**. DevQ sends one synthetic check and saves a working key in your login Keychain. TypeSafe [bills for input tokens](https://typesafe.ai/pricing). Review its [retention settings](https://help.typesafe.ai/articles/5974925716) before connecting.
+DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API key](https://console.typesafe.ai/keys) and choose **Verify and enable**. One synthetic check verifies the key before DevQ saves it in Keychain. TypeSafe [bills for input tokens](https://typesafe.ai/pricing). Review its [retention settings](https://help.typesafe.ai/articles/5974925716) before connecting.
 
-The menu starts a separate classification history. It includes each distinct background workload the controller sees, including existing jobs, light workers, local predictions, optional profiles and automated browser groups. Personal apps, agent sessions, system processes and jobs that finish between scans remain outside this feed. DevQ never uploads its old history.
+**Observation is the default.** Jev classifies unfamiliar background work. The menu and `devq status` show potential queue candidates and exclusions among the distinct patterns seen in the last five seconds. These are possible disagreements with DevQ. They do not measure accuracy or count jobs actually paused.
 
-For each new pattern, the menu sends recognized tool and operation labels, rounded peak CPU and memory and whether the process spawned children. Other names use generic labels. Commands, paths, environment variables, process IDs and local hashes stay private. Jev returns a [Choice](https://docs.typesafe.ai/primitives/choice) using `jev-latest`. The local cache holds up to 4,096 classifications for 30 days. Matching jobs reuse the answer. New checkouts learn independently.
+**Apply roles to new jobs** lets DevQ use a cached [classification](https://docs.typesafe.ai/primitives/choice) in Automatic mode. Confidence and winning probability must both reach 85%.
 
-**Automatic** mode uses Jev to fill gaps in CPU and memory forecasts. Both confidence and the winning probability must exceed 50%. Below 85%, DevQ also requires a matching measurement from this worker or a previous run of the same pattern. Routine and uncertain answers never affect admission.
+- A build or background development worker needs independent local evidence, such as a build command or project toolchain, before it can join the queue. Normal observation, safety checks and FIFO rules still apply.
+- Servers, sessions, personal apps and system helpers stay running. Browser automation follows the existing browser checks. A browser label alone cannot queue a browser.
+- Unknown, weak or expired answers leave local rules unchanged. Running jobs keep their decisions. Manual mode always observes. DevQ alone estimates CPU and memory needs and sets limits.
 
-Jev can raise a reservation to one core or 1/64 of RAM. It cannot lower measured usage or a local forecast. Its four-second window starts when the worker reaches the front of the queue. A separate four seconds cover startup. FIFO order, observation, thermal and memory limits, and protected sessions still apply. **Manual** mode collects answers without using them.
+Only fixed categories for tool, operation, parent, launch context, installation origin and behavior go to Jev. Unknown names, commands, paths, environment values, process IDs, local hashes and resource readings stay on the Mac. DevQ skips known batch compilers and tests, terminal sessions, protected apps and system processes.
 
-**Jev learning** shows how many workers had a forecast changed and how many would have started sooner without a Jev reservation. Each count includes a worker at most once per controller run. `devq status` shows the counters and labels matching hints as `jev-cpu` or `jev-ram`.
+The menu reuses up to 4,096 classifications for 30 days. A new checkout, launch context or change such as spawning children can trigger a fresh classification. Pending patterns with identical labels share one request. The limit is 5,000 attempts per UTC day. Upgrading discards old resource predictions and preserves daily usage.
 
-The menu makes one request at a time, up to 5,000 attempts per UTC day. Pending workloads with identical request data share one call and keep separate cache entries. When the cache fills, DevQ evicts inactive patterns first and keeps the original expiry dates. When there’s a backlog, Jev prioritizes recent workloads and takes the oldest sample every fourth decision. This only affects classification. Worker admission order stays the same.
-
-Errors back off while the controller continues locally. Quitting the menu stops requests. Saved hints can still apply until they expire. **Disconnect and remove key** removes the key and disables hints, retaining the local classification history and daily count.
+Quitting the menu stops requests. Cached roles can still apply until expiry. **Disconnect and remove key** disables their use, removes the key and retains local history and the daily count.
 
 ## Agent awareness
 

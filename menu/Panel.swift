@@ -245,7 +245,7 @@ struct PopoverView: View {
           Text("\(snap.learned) local patterns")
           Divider()
         }
-        Button("Jev learning…") { model.configuringJev = true }
+        Button("Jev roles…") { model.configuringJev = true }
         Divider()
         Button("Open DevQ folder") { NSWorkspace.shared.open(Local.directory) }
         Button("Open guide") {

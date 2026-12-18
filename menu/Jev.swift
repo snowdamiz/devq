@@ -3,30 +3,33 @@ import Security
 
 // Only these typed fields are encoded. The local cache key never leaves the Mac.
 struct JevState: Encodable, Equatable {
-  let tool, operation: String
-  let peakMiB, peakCPUPercent: Int
-  let spawnedChildren: Bool
+  let tool, operation, parent, launch, origin, behavior: String
 
   static let tools = Set("""
     bun node deno tsgo tsc go cargo rustc javac java gradle swift swiftc swift-frontend xcodebuild clang clang++ ld git cmake python python3 pytest ruby rspec dotnet esbuild vite webpack eslint biome ffmpeg gcc g++ zig docker wasm-opt browser other
     """.split(separator: " ").map(String.init))
-  static let operations = Set("build test check compile lint install fetch clone run bundle typecheck format link evaluate unknown headless".split(separator: " ").map(String.init))
+  static let operations = Set("build test check compile lint install fetch clone run bundle typecheck format link evaluate script module unknown".split(separator: " ").map(String.init))
+
+  var valid: Bool {
+    Self.tools.contains(tool) && Self.operations.contains(operation) &&
+      ["agent", "shell", "wrapper", "builder", "runtime", "other"].contains(parent) &&
+      ["agent", "shell", "wrapper", "indirect", "service", "runner"].contains(launch) &&
+      ["project", "toolchain", "package", "standalone"].contains(origin) &&
+      ["leaf", "children", "network"].contains(behavior)
+  }
 
   static func parse(_ line: Substring) -> (String, Self)? {
-    let c = line.split(separator: " ")
-    guard c.count == 6, c[0].utf8.count == 16,
-      c[0].allSatisfy({ $0.isHexDigit }), c[0] != "0000000000000000",
-      tools.contains(String(c[1])), operations.contains(String(c[2])),
-      let mem = Int(c[3]), (0...16777216).contains(mem), mem % 32 == 0,
-      let cpu = Int(c[4]), (0...102400).contains(cpu), cpu % 25 == 0,
-      c[5] == "0" || c[5] == "1"
-    else { return nil }
-    return (String(c[0]), Self(tool: String(c[1]), operation: String(c[2]), peakMiB: mem,
-                              peakCPUPercent: cpu, spawnedChildren: c[5] == "1"))
+    let c = line.split(separator: " ").map(String.init)
+    guard c.count == 7, c[0].utf8.count == 16, c[0] != "0000000000000000",
+          c[0].allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+    let state = Self(tool: c[1], operation: c[2], parent: c[3], launch: c[4], origin: c[5], behavior: c[6])
+    return state.valid ? (c[0], state) : nil
   }
 }
 
-enum JevKind: String, Codable { case memory, cpu, routine, uncertain }
+enum JevKind: String, Codable {
+  case build, browser, worker, server, session, personal, system, uncertain
+}
 
 struct JevResult {
   let kind: JevKind
@@ -57,21 +60,25 @@ struct JevAPI {
   private struct Question: Encodable {
     let type = "choice"
     let instructions = """
-      Classify the likely near-term resource bottleneck of a background developer process.
-      This is an early sample. CPU 100 means one logical core. Use the operation and tool as context.
-      Choose uncertain when evidence is weak or mixed.
+      Identify the primary purpose of this noninteractive process. Labels are categories, not names.
+      Use ancestry, origin and behavior together. A runtime or agent ancestor alone is weak evidence.
+      Choose uncertain if purpose is unclear.
       """
     let criteria = [
-      "memory": "Likely to grow to a large memory footprint, even if the initial sample is small.",
-      "cpu": "Likely to sustain at least one busy core without large memory growth.",
-      "routine": "Likely a lightweight or mostly waiting worker.",
-      "uncertain": "Insufficient evidence or unclear dominant resource."
+      "build": "Finite build, test, compilation, type check or lint job.",
+      "browser": "Browser automation for development or testing.",
+      "worker": "Other finite background development work, such as a packaging or code generation job.",
+      "server": "Long-running development server, watcher or persistent service for a project.",
+      "session": "Interactive user session, coding agent, editor or essential helper for a live session.",
+      "personal": "Ordinary personal application or its background helper, unrelated to development.",
+      "system": "Operating system process or infrastructure service unrelated to a project.",
+      "uncertain": "Insufficient or conflicting evidence to identify the purpose."
     ]
   }
   private struct Request: Encodable {
     let state: JevState
     let model = "jev-latest"
-    let questions = ["resource": Question()]
+    let questions = ["purpose": Question()]
   }
   private struct Response: Decodable {
     struct Answer: Decodable {
@@ -97,6 +104,7 @@ struct JevAPI {
   }()
 
   static func request(_ state: JevState, key: String) throws -> URLRequest {
+    guard state.valid else { throw JevError.format }
     guard !key.isEmpty, key.utf8.count <= 1024, key.utf8.allSatisfy({ (33...126).contains($0) })
     else { throw JevError.key }
     var request = URLRequest(url: URL(string: "https://api.typesafe.ai/v1/systemone")!)
@@ -117,7 +125,7 @@ struct JevAPI {
     }
     guard data.count <= 65536, let response = try? JSONDecoder().decode(Response.self, from: data),
       response.model.hasPrefix("jev-"), response.usage.input_tokens > 0,
-      let answer = response.answers["resource"], answer.type == "choice",
+      let answer = response.answers["purpose"], answer.type == "choice",
       (0...1).contains(answer.confidence),
       Set(answer.probabilities.keys) == Set(Question().criteria.keys),
       answer.probabilities.values.allSatisfy({ (0...1).contains($0) }),

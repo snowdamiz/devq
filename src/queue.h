@@ -118,12 +118,12 @@ static bool can_park(Job *j) {
     return false;
   /* Recheck mode immediately before a stop. The same image can exec
      again with interactive arguments without changing its PID or birth. */
-  if (j->gitReader || j->detachedTest) {
+  if (j->gitReader || j->detachedTest || j->rolePromoted) {
     Job current = *j;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (!j->key || proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
         current.key != j->key || current.detachedTest != j->detachedTest ||
-        current.gitReader != j->gitReader)
+        current.gitReader != j->gitReader || (j->rolePromoted && !valid_promotion(&current)))
       return false;
   }
   int children[16];
@@ -221,8 +221,9 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (p->kp_eproc.e_ppid == getppid())
       s = BATCH;
 #endif
-    if (s == IGNORE)
+    if (s == IGNORE || (s == REVIEW && !jevPublishing && !jevApply))
       return false;
+    j->launchScope = s;
     j->pid = pid;
     j->ppid = (pid_t)b->pbi_ppid;
     j->birth = birthof(b);
@@ -258,6 +259,12 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->guarded |= !j->learnable;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
+    // A review-only process has no retained job record. Only its first
+    // scan can promote it, even if the response arrives in the next scan.
+    if (j->launchScope == REVIEW && r.ri_proc_start_abstime <= previousScan)
+      j->guarded = true;
+    if (!jev_discover(j, j->launchScope == REVIEW && child_present(j->pid)))
+      return false;
   }
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
@@ -414,15 +421,6 @@ static void collect(void) {
   }
   qsort(jobs, nj, sizeof(Job), cmp);
 }
-static double forecast_memory(const Job *j) {
-  return j->advice == 'm' ? fmax(j->estimateMem, ramMiB / 64) : j->estimateMem;
-}
-static double cpu_demand(const Job *j) {
-  // Before launch use the local forecast. Once running, keep Jev's short
-  // ramp reservation between scans, always charging at least actual usage.
-  double demand = j->active ? j->cpu : fmax(j->cpu, j->estimateCPU);
-  return j->advice == 'c' ? fmax(1, demand) : demand;
-}
 static double reserve(Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
@@ -431,7 +429,7 @@ static double reserve(Job *j) {
   if (j->probe && !j->learned && now - j->admitted < 4)
     return fmax(j->mem, ramMiB / 64);
   if (!j->active || now - j->admitted < 4)
-    return fmax(j->mem, forecast_memory(j));
+    return fmax(j->mem, j->estimateMem);
   /* Keep a decaying reservation while a previously fast-growing job ramps. */
   return fmax(j->mem,
               j->estimateMem * exp(-(now - j->admitted - 4) /
@@ -653,7 +651,6 @@ static void schedule(Meter m) {
   double runningFills = 0, room = 0;
   uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
-  double jevMem = 0, jevCPU = 0;
   double cold = browserCold, parents = 0;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
@@ -686,20 +683,12 @@ static void schedule(Meter m) {
     }
     if (j->active) {
       double charge = reserve(j);
-      if (j->advice) {
-        Job local = *j;
-        local.advice = 0;
-        double memory = charge - reserve(&local), coresAdded = cpu_demand(j) - j->cpu;
-        jevMem += memory;
-        jevCPU += coresAdded;
-        record_jev(j, memory > 0 || coresAdded > 0, false);
-      }
       used += charge;
       if (j->backfilled)
         runningFills += charge;
       if (j->adjusted || j->backfilled || j->probe)
         resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
-      cpu += cpu_demand(j);
+      cpu += j->cpu;
       n++;
       priority(j);
     }
@@ -748,15 +737,8 @@ static void schedule(Meter m) {
     /* A matching run may have finished while this worker was waiting. */
     if (j->held && j->predictionRevision != learnedRuns)
       predict(j);
-    // FIFO waiting behind another ticket must not spend the advisory window.
-    if (!blocked && m.level < 1 && j->advice && !j->adviceSince)
-      j->adviceSince = now;
     double extra = reserve(j) - (j->held ? j->mem : 0);
-    double demand = cpu_demand(j);
-    Job local = *j;
-    local.advice = 0;
-    double addedMem = j->advice ? reserve(j) - reserve(&local) : 0;
-    double addedCPU = j->advice ? demand - cpu_demand(&local) : 0;
+    double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? (nWaiting ? FIFO : PACE)
                           : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);
@@ -794,16 +776,6 @@ static void schedule(Meter m) {
       j->delay = READY;
       room = 0;
     }
-    // Compare just this decision on the same snapshot, without side effects.
-    // Exclude FIFO waits, an already closed gate and unchanged forecasts.
-    bool changed = addedMem > 0 || addedCPU > 0;
-    bool delayed = false;
-    if (!blocked && !j->pending && m.level < 1 && j->delay != READY &&
-        (changed || jevMem > 0 || jevCPU > 0)) {
-      enum Delay base = capacity(m, used - jevMem, extra - addedMem, cpu - jevCPU,
-                                 demand - addedCPU, n == 0 && !j->launch, &local);
-      delayed = pace_waiter(&local, m, base) == READY;
-    }
     bool small = small_waiter(j);
     if (j->launch) {
       if (!notify_launch(j))
@@ -822,13 +794,7 @@ static void schedule(Meter m) {
       /* A target which became unsafe to control must keep running. */
       j->guarded = true;
       j->priorityOnly = true;
-      j->advice = 0;
-      extra -= addedMem;
-      demand -= addedCPU;
-      addedMem = addedCPU = 0;
     }
-    record_jev(j, changed && (!blocked || fill) && (j->held || !j->guarded),
-               delayed && (j->held || j->launch));
     if (j->held || (j->launch && j->delay != READY)) {
       line[nWaiting++] = j;
       j->position = nWaiting;
@@ -864,8 +830,6 @@ static void schedule(Meter m) {
     n++;
     used += extra;
     cpu += demand;
-    jevMem += addedMem;
-    jevCPU += addedCPU;
     if (!j->launch)
       priority(j);
   }

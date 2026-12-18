@@ -33,6 +33,7 @@
 #define MAXJ 4096
 #define MAXP 4096
 #define OBSERVE 1.5
+enum Scope { IGNORE, INDIRECT, BATCH, REVIEW };
 enum Delay {
   READY,
   VM,
@@ -84,11 +85,10 @@ typedef struct {
 } Pattern;
 typedef struct {
   pid_t pid, ppid;
-  uint64_t birth, image, key, instance, jevKey;
-  const char *operation;
-  char advice;
-  double adviceSince;
-  bool jevApplied, jevDelayed;
+  uint64_t birth, image, key, instance, roleKey;
+  const char *operation, *origin;
+  enum Scope launchScope;
+  bool completeArgs, rolePromoted;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;

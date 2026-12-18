@@ -99,7 +99,6 @@ static bool interactive_args(int ac, char **av) {
   }
   return false;
 }
-enum Scope { IGNORE, INDIRECT, BATCH };
 static enum Scope scope(pid_t pid) {
   struct kinfo_proc *self = lookup(pid);
   if (!self)
@@ -140,7 +139,9 @@ static enum Scope scope(pid_t pid) {
   for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
     if ((fd[i].proc_fd == 1 || fd[i].proc_fd == 2) && fd[i].proc_fdtype == PROX_FDTYPE_PIPE)
       return BATCH;
-  return p->kp_eproc.e_ppid > 1 ? INDIRECT : IGNORE;
+  // A CLI launched by a user service has no trusted agent ancestry. Only
+  // consider a developer tool here, never a GUI, terminal or system parent.
+  return p->kp_eproc.e_ppid > 1 ? INDIRECT : REVIEW;
 }
 /* Only leaf readers can be stopped. A writer, network transfer, hook or
    nested Git helper may already own a lock or be feeding a live protocol. */
@@ -205,6 +206,10 @@ static const char *operation(int ac, char **av) {
       return verbs[i];
   if (IS(av[1], "-e", "--eval", "-c") || (ac > 2 && EQ(av[2], "--eval")))
     return "evaluate";
+  if (ac > 2 && EQ(av[1], "-m"))
+    return IS(av[2], "pytest", "unittest") ? "test" : "module";
+  if (strstr(av[1], ".") && IS(strrchr(av[1], '.'), ".py", ".rb", ".js", ".ts", ".cjs", ".mjs"))
+    return "script";
   return "unknown";
 }
 static bool identify(Job *j, const char *path, bool browser) {
@@ -258,8 +263,15 @@ static bool identify(Job *j, const char *path, bool browser) {
     j->image = tag(path, strlen(path));
     uint64_t shape = signature(j->exe, ac, av);
     j->key = local_key(j->pid, shape);
-    j->jevKey = j->key ? j->key : shape;
     j->operation = operation(ac, av);
+    j->completeArgs = complete;
+    j->origin = HAS(path, "/node_modules/") || HAS(path, "/.venv/") ||
+                        HAS(path, "/target/debug/") || HAS(path, "/target/release/") ||
+                        HAS(path, "/.build/") ? "project" :
+                HAS(path, "/Toolchains/") || HAS(path, "/CommandLineTools/") ||
+                        HAS(path, "/.rustup/") || HAS(path, "/.cargo/bin/") ? "toolchain" :
+                HAS(path, "/Homebrew/") || HAS(path, "/homebrew/") ||
+                        HAS(path, "/Cellar/") ? "package" : "standalone";
   }
   memset_s(buf, sizeof(buf), 0, len);
   return ok;

@@ -2,118 +2,6 @@
 #include "../src/devq.c"
 #include <assert.h>
 
-static void test_jev(void) {
-  char *av[] = {"bun", "test", "--token", "private"};
-  assert(EQ(operation(4, av), "test") && EQ(tool_label("bun.native"), "bun"));
-  av[1] = "/private/project/command";
-  assert(EQ(operation(4, av), "unknown") && EQ(tool_label("secret-tool"), "other"));
-  ramMiB = 16384;
-  now = 100;
-  advice[0] = (JevHint){.key = 123, .until = 1000, .kind = 'm'};
-  adviceCount = 1;
-  Job j = {.jevKey = 123, .eligible = true, .mem = 32};
-  assert(!suggestion(&j, 900));
-  j.material = true;
-  j.advice = suggestion(&j, 900);
-  assert(j.advice == 'm' && reserve(&j) == 256 && !suggestion(&j, 1000));
-  j.mem = 800;
-  assert(reserve(&j) == 800);
-  for (int i = 0; i < 8; i++) {
-    Job k = j;
-    if (i == 0) k.observing = true;
-    if (i == 1) k.guarded = true;
-    if (i == 2) k.priorityOnly = true;
-    if (i == 3) k.seeded = true;
-    if (i == 4) k.child = true;
-    if (i == 5) k.adviceSince = now - 4;
-    if (i == 6) k.active = true;
-    if (i == 7) k.jevKey = 456;
-    assert(!suggestion(&k, 900));
-  }
-  advice[0].kind = 'c';
-  assert(suggestion(&j, 900) == 'c');
-  advice[0].kind = 'C';
-  j.held = true;
-  j.queued = now - 600;
-  assert(!suggestion(&j, 900));
-  j.learned = true;
-  j.estimateCPU = .7;
-  j.advice = suggestion(&j, 900);
-  assert(j.advice == 'c' && cpu_demand(&j) == 1);
-  j.estimateCPU = 3;
-  assert(cpu_demand(&j) == 3);
-  j.learned = false;
-  j.peakCPU = .5;
-  assert(suggestion(&j, 900) == 'c');
-  advice[0].kind = 'M';
-  j.mem = j.peakMem = 127;
-  assert(!suggestion(&j, 900));
-  j.peakMem = 128;
-  j.advice = suggestion(&j, 900);
-  assert(j.advice == 'm' && reserve(&j) == 256);
-  j.learned = true;
-  j.estimateMem = 900;
-  assert(reserve(&j) == 900);
-  puts("PASS majority advice requires corroboration and preserves stronger measured forecasts");
-  adviceCount = 0;
-  assert(!suggestion(&j, 900));
-  now = 0;
-  puts("PASS Jev hints preserve discovery, real usage, expiry, local learning and protected jobs");
-}
-
-static void test_jev_decisions(void) {
-  int cwd = open(".", O_RDONLY);
-  char dir[] = "/tmp/devq-sandbox-jev-XXXXXX";
-  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
-  dry = false;
-  cores = 2;
-  ramMiB = 16384;
-  cfg = defaults(cores, ramMiB);
-  now = 1000;
-  lastAdmission = now - 2.6;
-  nLaunches = nBrowsers = 0;
-  browserCPU = browserMem = browserCold = 0;
-  jevForecasts = jevDelays = 0;
-  Meter m = {.pressure = 1, .level = .4, .pace = 2.5, .cpu = .98, .budget = 8000};
-  Job head = {.pid = getpid(), .held = true, .eligible = true, .material = true, .priority = true,
-              .ticket = 1, .queued = now - 90, .estimateCPU = 1.6, .mem = 100,
-              .predictionRevision = learnedRuns};
-  nj = 2;
-  jobs[0] = (Job){.material = true, .eligible = true, .active = true, .priority = true,
-                  .admitted = now - 2.6, .cpu = .1, .advice = 'c'};
-  jobs[1] = head;
-  schedule(m);
-  schedule(m);
-  assert(jobs[1].held && jobs[1].delay == CPU && jevForecasts == 1 && jevDelays == 1);
-  jobs[0].advice = 0;
-  schedule(m);
-  assert(jobs[1].active && !jobs[1].held);
-  puts("PASS active CPU hint changes a real admission across scans and counts one delay per worker");
-
-  now += 10;
-  m = (Meter){.pressure = 2, .budget = 200};
-  jevForecasts = jevDelays = 0;
-  jobs[0] = head;
-  jobs[0].estimateMem = 300;
-  jobs[1] = head;
-  jobs[1].ticket = 2;
-  jobs[1].advice = 'm';
-  schedule(m);
-  assert(jobs[1].delay == FIFO && !jobs[1].adviceSince && !jevForecasts && !jevDelays);
-  now += 10;
-  jobs[0] = jobs[1];
-  nj = 1;
-  schedule(m);
-  assert(jobs[0].delay == MEMORY && jobs[0].adviceSince == now && jevForecasts == 1 && jevDelays == 1);
-  now += 4;
-  jobs[0].advice = 0;
-  schedule(m);
-  assert(jobs[0].active && !jobs[0].held);
-  assert(!unlink("held") && fchdir(cwd) == 0 && !rmdir(dir));
-  close(cwd);
-  puts("PASS FIFO wait preserves the RAM hint window and it changes only the head decision");
-}
-
 static void test_host(double n, double mem) {
   cores = n;
   ramMiB = mem;
@@ -822,6 +710,58 @@ static void test_coverage(void) {
   puts("PASS Git admission modes, detached tests and bounded user/system CPU attribution");
 }
 
+static void test_roles(void) {
+  Job j = {.key = 3, .image = 4, .launchScope = INDIRECT, .completeArgs = true,
+           .operation = "script", .origin = "standalone", .exe = "node"};
+  JevSample plain = context_for(&j, "leaf");
+  assert(ambiguous(&j) && compare_role(plain, 'b') == UNCHANGED);
+  j.origin = "project";
+  JevSample dev = context_for(&j, "leaf");
+  assert(dev.key != plain.key && compare_role(dev, 'b') == PROMOTE);
+  assert(compare_role(dev, 'w') == PROMOTE && compare_role(dev, 'u') == UNCHANGED);
+  assert(compare_role(dev, 'a') != PROMOTE);
+  for (const char *p = "sipo"; *p; p++) assert(compare_role(dev, *p) == PROTECT);
+  JevSample server = context_for(&j, "network"), parent = context_for(&j, "children");
+  assert(server.key != dev.key && parent.key != dev.key && server.key != parent.key);
+  assert(compare_role(server, 'w') == UNCHANGED && compare_role(parent, 'b') == UNCHANGED);
+  j.launchScope = BATCH;
+  assert(context_for(&j, "leaf").key != dev.key);
+  j.completeArgs = false;
+  assert(!ambiguous(&j));
+  j.completeArgs = true;
+  strlcpy(j.exe, "rustc", sizeof(j.exe));
+  assert(!ambiguous(&j));
+  j.launchScope = REVIEW;
+  assert(ambiguous(&j));
+  strlcpy(j.exe, "codex", sizeof(j.exe));
+  assert(!ambiguous(&j) && !jev_discover(&j, false));
+  char *module[] = {"python3", "-m", "pytest"};
+  assert(EQ(operation(3, module), "test"));
+  puts("PASS role evidence, new behavior keys, browser boundary and local exemptions");
+
+  // Model an already screened, headless leaf with valid file descriptors.
+  Job fresh = {.pid = getpid(), .key = 3, .image = 4, .launchScope = INDIRECT,
+               .completeArgs = true, .operation = "build", .origin = "project",
+               .exe = "codegen", .learnable = true, .priorityOnly = true};
+  JevSample leaf = context_for(&fresh, "leaf");
+  roles[0] = (JevRole){.key = leaf.key, .until = time(NULL) + 60, .kind = 'b'};
+  roleCount = 1;
+  jevEnabled = true;
+  assert(jev_discover(&fresh, false) && !fresh.eligible && !fresh.rolePromoted);
+  jevApply = true;
+  Job guarded = fresh;
+  guarded.guarded = true;
+  assert(jev_discover(&guarded, false) && !guarded.eligible && !guarded.rolePromoted);
+  roles[0].until = time(NULL) - 1;
+  assert(jev_discover(&fresh, false) && !fresh.eligible);
+  roles[0].until = time(NULL) + 60;
+  if (!connected(getpid()))
+    assert(jev_discover(&fresh, false) && fresh.eligible && fresh.rolePromoted && !fresh.priorityOnly);
+  jevApply = jevEnabled = false;
+  roleCount = 0;
+  puts("PASS role observation, opt-in, guard and expiry checks");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -894,8 +834,8 @@ int main(void) {
   s.held = true;
   finish(&s);
   assert(pattern(42)->runs == 3);
+  test_roles();
   test_coverage();
-  test_jev();
   test_protection();
   test_exit_after_snapshot();
   test_compression();
@@ -903,7 +843,6 @@ int main(void) {
   test_recovery();
   test_backfill();
   test_stalled_queue();
-  test_jev_decisions();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

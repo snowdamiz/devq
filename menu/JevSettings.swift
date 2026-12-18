@@ -41,6 +41,11 @@ final class JevController: ObservableObject {
     }
   }
 
+  func setApplying(_ value: Bool) {
+    guard !saving else { return }
+    Task { @MainActor in status = await worker.setApplying(value) }
+  }
+
   func configure(_ key: String?) {
     guard !saving else { return }
     saving = true
@@ -72,19 +77,19 @@ struct JevSettings: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 18) {
+    VStack(alignment: .leading, spacing: 15) {
       HStack {
         Button(action: back) {
           Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
             .frame(width: 28, height: 28).background(.primary.opacity(0.07), in: Circle())
         }.buttonStyle(.plain).help("Back to DevQ")
         HStack {
-          Text("Jev learning").font(.system(size: 19, weight: .semibold))
+          Text("Jev roles").font(.system(size: 19, weight: .semibold))
           Spacer()
         }.frame(height: 36).overlay { DragSurface() }
       }
       VStack(alignment: .leading, spacing: 10) {
-        Label(status.enabled ? "Workload classifications" : "Learn across projects",
+        Label(status.enabled ? "Process roles" : "Recognize background work",
               systemImage: "square.stack.3d.up.fill").font(.headline).foregroundStyle(iris)
         if status.enabled {
           HStack {
@@ -93,22 +98,32 @@ struct JevSettings: View {
             number(status.calls, "Calls today")
           }
           Divider()
-          Text("\(status.memory) memory hints · \(status.cpu) CPU hints")
-          if snapshot.online, let forecasts = snapshot.jevForecasts, let delays = snapshot.jevDelays {
-            Text("\(forecasts) forecasts changed · \(delays) jobs delayed")
-              .help("Since DevQ started. A delay counts once per job, only when the same readings without Jev would have allowed it to start.")
+          Text("\(status.development) development · \(status.protected) protected · \(status.known - status.development - status.protected) unsure")
+          if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions {
+            Text("Recent matches  ·  \(candidates) to queue  ·  \(exclusions) to protect")
+              .foregroundStyle(.secondary)
+              .help("Distinct patterns from the last five seconds where the role differs from DevQ’s local classification. These are suggestions, not verified mistakes.")
           }
-          Text("\(status.tokens.formatted()) input tokens today")
-            .foregroundStyle(.secondary)
         } else {
-          Text("Jev classifies each distinct background workload DevQ sees, including jobs it already knows. New classifications are saved on this Mac for 30 days.")
+          Text("Jev helps identify unfamiliar background processes. Start in observation mode and review its suggestions here.")
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(16).modifier(GlassCard())
+      if status.enabled {
+        VStack(alignment: .leading, spacing: 6) {
+          Toggle("Apply roles to new jobs", isOn: Binding(
+            get: { status.applying }, set: { controller.setApplying($0) }
+          )).toggleStyle(.switch).controlSize(.small).font(.headline)
+          Text(snapshot.jevMode == "apply" && status.applying ?
+            "Strong matches can change which new jobs qualify. DevQ handles all resource limits locally." :
+            "Observing only. Queue decisions stay local. Applying roles requires Automatic mode.")
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+      }
       VStack(alignment: .leading, spacing: 7) {
         Label("What goes to TypeSafe", systemImage: "lock.shield")
           .font(.headline)
-        Text("Recognized tool and operation labels, rounded CPU and memory peaks, and whether a process started children. Unknown names stay private.")
-        Text("Commands, paths, project IDs and environment values stay on this Mac.")
+        Text("Only labels for the tool, operation, parent, launch context, origin and behavior.")
+        Text("Commands, paths, unknown names and resource use stay on this Mac.")
           .foregroundStyle(.secondary)
       }
       if !status.enabled {
@@ -124,7 +139,7 @@ struct JevSettings: View {
             .font(.callout).foregroundStyle(.secondary)
         }
       } else {
-        Text("Automatic mode checks weaker hints against measured usage. Queue counts reset when the controller restarts. Calls reset at midnight UTC.")
+        Text("\(status.tokens.formatted()) input tokens today · Resets at midnight UTC")
           .foregroundStyle(.secondary)
       }
       Spacer(minLength: 0)
