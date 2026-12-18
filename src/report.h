@@ -34,6 +34,15 @@ typedef struct {
 } DisplaySample;
 static DisplaySample displayed[COUNT(pidmap)];
 
+/* Local resource accounting can include unclassified work. It only appears
+   as a job after a Jev decision or actual DevQ admission in Apply mode. */
+static bool display_job(const Job *j) {
+  if (j->roleExcluded) return false;
+  if (!jevApply || j->managed || j->held) return true;
+  JevRole role = role_for(observed_key(j));
+  return role.score >= 700 && (worker_role(role) || role.kind == 's' || role.kind == 'a');
+}
+
 /* Use the same reporting interval for tracked jobs and all other measurable
    processes, including those below the eight visible rows. Unobserved work
    (other accounts, exited processes, first samples) stays unassigned. */
@@ -63,7 +72,7 @@ static Shares activity(Meter m, Other top[8]) {
       elapsed = r.ri_user_time;
     *before = (DisplaySample){r.ri_proc_start_abstime, r.ri_user_time, current};
     Job *job = find(jobs, nj, pid);
-    if (treeOf[pid] || (job && !job->roleExcluded)) {
+    if (treeOf[pid] || (job && display_job(job))) {
       jobTime += elapsed * tickSeconds;
       continue;
     }
@@ -121,7 +130,7 @@ static void status(FILE *out, Meter m) {
   int waiting = nWaiting, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held || j->roleExcluded)
+    if (j->held || !display_job(j))
       continue;
     if (j->observing)
       watch++;
@@ -196,7 +205,7 @@ static void status(FILE *out, Meter m) {
   }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held || j->roleExcluded || (!dry && !j->material && !j->observing))
+    if (j->held || !display_job(j) || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
             j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);

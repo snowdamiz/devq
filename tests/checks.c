@@ -783,9 +783,11 @@ static void test_roles(void) {
   jevIds[12] = (JevIdentity){.birth = 42, .parent = 10, .seen = now, .key = 11, .image = 4};
   jevApply = true;
   jev_decide(&j);
-  assert(j.rolePending && !j.eligible);
-  roles[0] = worker;
+  assert(j.rolePending && !j.eligible && !display_job(&j));
+  roles[0] = (JevRole){.key = 11, .kind = 'u', .score = 999, .until = time(NULL) + 120};
   roleCount = 1;
+  assert(!display_job(&j));
+  roles[0] = worker;
   Job late = j, guarded = j, reused = j, refused = j;
   late.started -= 5;
   guarded.guarded = true;
@@ -795,10 +797,12 @@ static void test_roles(void) {
   jev_decide(&reused);
   assert(!late.eligible && !guarded.eligible && !reused.eligible);
   jev_decide(&j);
-  assert(j.eligible && valid_promotion(&j));
+  assert(j.eligible && valid_promotion(&j) && display_job(&j));
   roles[0].kind = 'p';
   jev_decide(&refused);
   assert(!refused.eligible && refused.guarded && !valid_promotion(&j));
+  assert(!display_job(&refused));
+  puts("PASS unreviewed, uncertain and personal processes stay outside Jobs in Apply mode");
   roles[0] = worker;
   roles[0].until = time(NULL) - 1;
   assert(!valid_promotion(&j));

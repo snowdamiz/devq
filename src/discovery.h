@@ -287,7 +287,7 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
     p++;
   while (p < end && !*p)
     p++;
-  bool automated = IS(base(path), "headless_shell", "chrome-headless-shell");
+  bool automated = false;
   bool helper = false;
   while (p < end && ac < n) {
     char *q = memchr(p, 0, (size_t)(end - p));

@@ -39,10 +39,17 @@ def publish(answers):
     (state / "roles.new").replace(state / "jev-roles-v4")
 
 
+browser_answer = "p"
+
+
 def answer_all():
     # Intentionally tell the controller that even the UI and shells are workers.
     # The local safety checks must remain effective independently.
     keys = {line.split("\t")[0]: ("w", 990) for line in lines()}
+    for row in lines():
+        key, name, *_ = row.split("\t")
+        if name in {"chrome", "fresh-viewer"}:
+            keys[key] = (browser_answer, 990)
     if keys and set(keys) != published:
         publish(keys)
         published.clear()
@@ -157,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
     (state / "jev-apply-v4").touch()
     (state / "profiles").write_text("node 120 1\nbun 120 1\ntsc 120 1\n")
     (state / "meter").write_text("2 0 1 4 .65")
-    for name in ("node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome"):
+    for name in ("node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome", "fresh-viewer"):
         shutil.copy2(root / "build/worker", state / name)
     parents = []
     auto_roles = True
@@ -248,13 +255,27 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         hook = shell([state / "git", "relay", "/bin/bash", "hooks/pre-push",
                       state / "bun", "relay", state / "bun", "lint"])
         browser = terminal("detached-gate", state / "chrome", "gate", "--headless=new", exe="node")
+        unlabeled = terminal("detached-gate", state / "fresh-viewer", "gate", "--headless=new", exe="node")
         try:
+            wait(lambda: keys("chrome") and keys("fresh-viewer"))
+            wait(lambda: "Jev answered " in status() and all(key in published
+                 for key in keys("chrome") | keys("fresh-viewer")))
+            # Wait until the controller processes a distinct answer for a sentinel.
+            before = int(status().split("Jev protected ")[1].split()[0])
+            sentinel = terminal("gate", "--sentinel", exe="chrome")
+            wait(lambda: int(status().split("Jev protected ")[1].split()[0]) > before)
+            assert "chrome  [" not in status() and "fresh-viewer  [" not in status()
+            assert why(sentinel)["state"] == "clear"
+            print("PASS apparent headless launches stay outside Jobs when Jev says personal")
+            browser_answer = "a"
+            published.clear()
+            wait(lambda: f"fresh-viewer  [1 process, parent {unlabeled}]" in status())
             wait(lambda: any("accounted" in l and l.endswith("  bun") for l in status().splitlines()))
             wait(lambda: f"chrome  [1 process, parent {browser}]" in status())
             assert why(hook)["state"] == why(browser)["state"] == "clear"
             wait(lambda: any(l.split("\t")[1] == "chrome" for l in lines()))
             assert "Waiting 8 " in status()
-            print("PASS Git hooks and detached automated Chrome count without suspending live protocols")
+            print("PASS Jev groups a new browser name and Chrome without suspending either or Git hooks")
         finally:
             (state / "finish").touch()
         wait(lambda: "chrome  [" not in status())
