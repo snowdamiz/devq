@@ -63,7 +63,7 @@ Jev can raise a reservation to one core or 1/64 of RAM. It cannot lower measured
 
 **Jev learning** shows how many workers had a forecast changed and how many would have started sooner without a Jev reservation. Each count includes a worker at most once per controller run. `devq status` shows the counters and labels matching hints as `jev-cpu` or `jev-ram`.
 
-The menu makes one request at a time, up to 5,000 attempts per UTC day. Pending workloads with identical request data share one call and keep separate cache entries. When there’s a backlog, Jev prioritizes recent workloads and takes the oldest sample every fourth decision. This only affects classification. Worker admission order stays the same.
+The menu makes one request at a time, up to 5,000 attempts per UTC day. Pending workloads with identical request data share one call and keep separate cache entries. When the cache fills, DevQ evicts inactive patterns first and keeps the original expiry dates. When there’s a backlog, Jev prioritizes recent workloads and takes the oldest sample every fourth decision. This only affects classification. Worker admission order stays the same.
 
 Errors back off while the controller continues locally. Quitting the menu stops requests. Saved hints can still apply until they expire. **Disconnect and remove key** removes the key and disables hints, retaining the local classification history and daily count.
 

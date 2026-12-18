@@ -176,5 +176,64 @@ struct JevChecks {
     precondition(migrated.calls == 3 && migrated.tokens == 99 && backlog.requests.count == 9)
     precondition(Set(hintsAfter.split(separator: "\n")) == Set(cached.hints.split(separator: "\n")))
     print("PASS restart republishes both hint tiers without new requests or trusting weak choices")
+
+    let full = dir.appendingPathComponent("full")
+    try FileManager.default.createDirectory(at: full, withIntermediateDirectories: false)
+    let fullFeed = full.appendingPathComponent("jev-inbox")
+    let fullBook = full.appendingPathComponent("jev-v1.json")
+    let fullMock = Fake()
+    fullMock.saved = "fixture-value"
+    var filled = JevBook()
+    filled.refresh(t)
+    func hex(_ index: Int) -> String { String(format: "%016x", index) }
+    for index in 1...JevBook.capacity {
+      filled.entries[hex(index)] = JevBook.Entry(kind: .cpu, confidence: 0.7, expires: t + 300 + index)
+    }
+    try JSONEncoder().encode(filled).write(to: fullBook)
+    try Data().write(to: full.appendingPathComponent("jev-enabled"))
+    let current = fullMock.worker(full)
+    _ = await current.start()
+    let live = "\(hex(1)) bun test 128 100 0"
+    let incoming = [5001, 5002].map { "\(hex($0)) swiftc compile 64 25 0" }
+    try Data(([live] + incoming).joined(separator: "\n").utf8).write(to: fullFeed)
+    _ = await current.tick(now: t)
+    status = await current.tick(now: t + 1)
+    precondition(fullMock.requests.count == 1, "an active cached pattern was evicted and requested again")
+    let retained = try JSONDecoder().decode(JevBook.self, from: Data(contentsOf: fullBook))
+    precondition(status.known == JevBook.capacity && status.tokens == 77)
+    precondition(retained.entries[hex(1)]?.expires == t + 301)
+    precondition(retained.entries[hex(2)] == nil && retained.entries[hex(3)] == nil)
+    precondition(retained.entries[hex(5001)] != nil && retained.entries[hex(5002)] != nil)
+    let relaunched = fullMock.worker(full)
+    _ = await relaunched.start()
+    _ = await relaunched.tick(now: t + 2)
+    precondition(fullMock.requests.count == 1)
+    _ = await relaunched.tick(now: t + 302)
+    precondition(fullMock.requests.count == 2 && fullMock.requests.last?.tool == "bun")
+    print("PASS full cache keeps live patterns through grouped inserts and restart without extending expiry")
+
+    var protected = filled
+    var inUse = Set(protected.entries.keys)
+    inUse.remove(hex(2))
+    inUse.insert(hex(6002))
+    let decision = JevResult(kind: .cpu, confidence: 0.75, tokens: 55)
+    protected.record(decision, for: [hex(6001), hex(6002)], live: inUse, now: t)
+    precondition(protected.entries.keys.count == JevBook.capacity && protected.tokens == 55)
+    precondition(Set(protected.entries.keys) == inUse)
+    print("PASS a batch larger than available space keeps current results ahead of departed patterns")
+
+    try JSONEncoder().encode(filled).write(to: fullBook)
+    let saturated = fullMock.worker(full)
+    _ = await saturated.start()
+    try Data("\(hex(6003)) git fetch 32 0 0\n\(hex(6004)) bun test 64 75 0".utf8).write(to: fullFeed)
+    _ = await saturated.tick(now: t)
+    let fullRows = (1...JevBook.capacity).filter { $0 != 1 }.map { "\(hex($0)) node run 32 25 0" }
+    try Data((fullRows + ["\(hex(6003)) git fetch 32 0 0"]).joined(separator: "\n").utf8).write(to: fullFeed)
+    status = await saturated.tick(now: t + 1)
+    precondition(status.pending == 1 && status.calls == 1)
+    try Data().write(to: fullFeed)
+    status = await saturated.tick(now: t + 2)
+    precondition(status.pending == 0 && status.calls == 2)
+    print("PASS a fully active cache defers background calls until a slot is available")
   }
 }

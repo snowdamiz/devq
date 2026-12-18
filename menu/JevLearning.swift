@@ -30,14 +30,22 @@ struct JevBook: Codable {
     entries = entries.filter { $0.value.expires > now }
   }
 
-  mutating func record(_ result: JevResult, for ids: [String], now: Int) {
+  mutating func record(_ result: JevResult, for ids: [String], live: Set<String>, now: Int) {
     let overflow = entries.count + ids.count - Self.capacity
+    var incoming = ids
     if overflow > 0 {
-      let oldest = entries.sorted { $0.value.expires < $1.value.expires }
+      // A live hit must survive the next poll. Never extend expiry to keep it.
+      let idle = entries.filter { !live.contains($0.key) }
+      if overflow > idle.count {
+        // A batch can contain both departed and current patterns. If the
+        // live set fills the book, keep the current results first.
+        incoming = ids.filter(live.contains) + ids.filter { !live.contains($0) }
+      }
+      let oldest = idle.sorted { $0.value.expires < $1.value.expires }
       for entry in oldest.prefix(overflow) { entries.removeValue(forKey: entry.key) }
     }
     let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + 30 * 86400)
-    for id in ids { entries[id] = entry }
+    for id in incoming.prefix(max(0, Self.capacity - entries.count)) { entries[id] = entry }
     tokens += result.tokens
   }
 
@@ -183,18 +191,22 @@ actor JevLearning {
     return snapshot()
   }
 
+  private func readInbox() -> [(String, JevState)]? {
+    guard let text = try? String(contentsOf: file("inbox"), encoding: .utf8) else { return nil }
+    return text.split(separator: "\n").compactMap(JevState.parse)
+  }
+
   // Only entries returned by Jev count as known. Never read DevQ's patterns file.
   private func ingest() -> Set<String> {
-    guard let text = try? String(contentsOf: file("inbox"), encoding: .utf8) else { return [] }
     var recent = Set<String>()
-    for line in text.split(separator: "\n") {
-      guard let (id, state) = JevState.parse(line), book.entries[id] == nil else { continue }
+    for (id, state) in readInbox() ?? [] {
+      recent.insert(id)
+      guard book.entries[id] == nil else { continue }
       if pending[id] == nil {
         guard order.count < JevBook.capacity else { continue }
         order.append(id)
       }
       pending[id] = state
-      recent.insert(id)
     }
     return recent
   }
@@ -206,6 +218,11 @@ actor JevLearning {
     guard !busy, now >= retry else { return snapshot() }
     guard book.attempts < JevBook.dailyLimit else {
       status.message = JevError.limit.rawValue
+      return snapshot()
+    }
+    if !order.isEmpty && recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
+       recent.isSuperset(of: book.entries.keys) {
+      status.message = "All cache slots are in use"
       return snapshot()
     }
     // Prefer the current inbox. Reserve every fourth decision for the oldest
@@ -228,7 +245,12 @@ actor JevLearning {
       guard generation == current, exists("enabled") else { return snapshot() }
       // Another poll may have updated a sample while the network was busy.
       let matches = group.filter { pending[$0] == state }
-      book.record(result, for: matches, now: now)
+      // The current feed can change while Jev answers, even between ticks.
+      var live = recent
+      if book.entries.count + matches.count > JevBook.capacity, let latest = readInbox() {
+        live = Set(latest.map { $0.0 })
+      }
+      book.record(result, for: matches, live: live, now: now)
       for match in matches { pending.removeValue(forKey: match) }
       order.removeAll { pending[$0] == nil }
       liveTurns = recentID == nil ? 0 : (liveTurns + 1) % 4
