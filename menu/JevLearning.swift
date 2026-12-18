@@ -6,6 +6,8 @@ struct JevBook: Codable {
     let confidence: Double
     let expires: Int
     var passiveInput: String?
+    // Optional for earlier books. Reading an answer never renews its expiry.
+    var lastUsed: Int?
     var role: String? {
       guard (0.70...1).contains(confidence) else { return nil }
       switch kind {
@@ -37,11 +39,13 @@ struct JevBook: Codable {
     let lifetime = result.kind == .uncertain ? 6 * 3600 : result.confidence < 0.85 ? 86400 : 30 * 86400
     let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + lifetime,
                       passiveInput: result.kind == .uncertain || result.kind == .other ? fingerprint : nil)
-    store(entry, for: ids, live: live)
+    store(entry, for: ids, live: live, now: now)
     tokens += result.tokens
   }
 
-  mutating func store(_ entry: Entry, for ids: [String], live: Set<String>) {
+  mutating func store(_ answer: Entry, for ids: [String], live: Set<String>, now: Int) {
+    var entry = answer
+    entry.lastUsed = now
     let overflow = entries.count + ids.count - Self.capacity
     var incoming = ids
     if overflow > 0 {
@@ -52,8 +56,17 @@ struct JevBook: Codable {
         // live set fills the book, keep the current results first.
         incoming = ids.filter(live.contains) + ids.filter { !live.contains($0) }
       }
-      let oldest = idle.sorted { $0.value.expires < $1.value.expires }
-      for entry in oldest.prefix(overflow) { entries.removeValue(forKey: entry.key) }
+      // Evict by last use. Expiry alone disproportionately evicts tentative
+      // answers between launches, even when older unused answers remain.
+      func older(_ a: Dictionary<String, Entry>.Element, _ b: Dictionary<String, Entry>.Element) -> Bool {
+        let x = a.value.lastUsed ?? 0, y = b.value.lastUsed ?? 0
+        return x == y ? a.value.expires < b.value.expires : x < y
+      }
+      if overflow == 1 {
+        if let oldest = idle.min(by: older) { entries.removeValue(forKey: oldest.key) }
+      } else {
+        for old in idle.sorted(by: older).prefix(overflow) { entries.removeValue(forKey: old.key) }
+      }
     }
     for id in incoming.prefix(max(0, Self.capacity - entries.count)) { entries[id] = entry }
   }
@@ -265,12 +278,16 @@ actor JevLearning {
   }
 
   // Only entries returned by Jev count as known. Never read DevQ's patterns file.
-  private func ingest() -> (Set<String>, Set<String>) {
+  private func ingest(now: Int) -> (Set<String>, Set<String>) {
     var recent = Set<String>(), fresh = Set<String>()
     for (id, state, justStarted) in readInbox() ?? [] {
       if justStarted { fresh.insert(id) }
       recent.insert(id)
-      guard book.entries[id] == nil else { continue }
+      if let cached = book.entries[id] {
+        // Persist recency with the next normal save, not on every poll.
+        if cached.lastUsed != now { book.entries[id]?.lastUsed = now }
+        continue
+      }
       if pending[id] == nil {
         guard order.count < JevBook.capacity else { continue }
         order.append(id)
@@ -283,7 +300,7 @@ actor JevLearning {
   func tick(now: Int = Int(Date().timeIntervalSince1970)) async -> JevStatus {
     guard let key, status.enabled, exists("enabled-v4") else { return status }
     book.refresh(now)
-    let (recent, fresh) = ingest()
+    let (recent, fresh) = ingest(now: now)
     guard !busy, now >= retry else { return snapshot() }
     if !order.isEmpty && recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
        recent.isSuperset(of: book.entries.keys) {
@@ -331,7 +348,7 @@ actor JevLearning {
         live = Set(latest.map { $0.0 })
       }
       if let passive {
-        book.store(passive, for: matches, live: live)
+        book.store(passive, for: matches, live: live, now: now)
       } else if let answer {
         book.record(answer, for: matches, live: live, now: now, fingerprint: fingerprint)
       }

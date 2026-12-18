@@ -430,6 +430,41 @@ struct JevChecks {
     precondition(fullMock.requests.count == 2 && fullMock.requests.last?.executable == "bun")
     print("PASS full cache keeps live patterns through grouped inserts and restart without extending expiry")
 
+    // A full book used to evict a recently used short-lived answer on the
+    // very next miss. Reproduce a gap in the feed, insertion and relaunch.
+    var mixed = JevBook()
+    mixed.refresh(t)
+    for index in 1...JevBook.capacity {
+      mixed.entries[hex(index)] = JevBook.Entry(kind: .other, confidence: 0.98,
+                                               expires: t + 29 * 86400 + index)
+    }
+    mixed.entries[hex(1)] = JevBook.Entry(kind: .uncertain, confidence: 0.42, expires: t + 300)
+    mixed.entries[hex(2)] = JevBook.Entry(kind: .build, confidence: 0.8, expires: t + 400)
+    try JSONEncoder().encode(mixed).write(to: fullBook)
+    let cacheMock = Fake()
+    cacheMock.saved = "fixture-value"
+    let warm = cacheMock.worker(full)
+    _ = await warm.start()
+    let recentlyUsed = "\(hex(1))\tunknown\tshell\t00000\t0\n\(hex(2))\tcompiler\tshell\t00000\t0"
+    try Data(recentlyUsed.utf8).write(to: fullFeed)
+    _ = await warm.tick(now: t)
+    precondition(cacheMock.requests.isEmpty)
+    try Data(incoming.joined(separator: "\n").utf8).write(to: fullFeed)
+    _ = await warm.tick(now: t + 15)
+    precondition(cacheMock.requests.count == 1)
+    let again = cacheMock.worker(full)
+    _ = await again.start()
+    try Data(recentlyUsed.utf8).write(to: fullFeed)
+    _ = await again.tick(now: t + 20)
+    _ = await again.tick(now: t + 21)
+    precondition(cacheMock.requests.count == 1, "evicted recent answers before their original expiry")
+    let saved = try JSONDecoder().decode(JevBook.self, from: Data(contentsOf: fullBook))
+    precondition(saved.entries.count == JevBook.capacity && saved.entries[hex(3)] == nil)
+    precondition(saved.entries[hex(1)]?.expires == t + 300 && saved.entries[hex(2)]?.expires == t + 400)
+    _ = await again.tick(now: t + 301)
+    precondition(cacheMock.requests.count == 2 && cacheMock.requests.last?.executable == "unknown")
+    print("PASS recently reused short-lived decisions survive eviction and restart until original expiry")
+
     var protected = filled
     var inUse = Set(protected.entries.keys)
     inUse.remove(hex(2))
