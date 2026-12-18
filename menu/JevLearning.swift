@@ -28,11 +28,14 @@ struct JevBook: Codable {
     entries = entries.filter { $0.value.expires > now }
   }
 
-  mutating func record(_ result: JevResult, for id: String, now: Int) {
-    if entries.count >= Self.capacity, let oldest = entries.min(by: { $0.value.expires < $1.value.expires }) {
-      entries.removeValue(forKey: oldest.key)
+  mutating func record(_ result: JevResult, for ids: [String], now: Int) {
+    let overflow = entries.count + ids.count - Self.capacity
+    if overflow > 0 {
+      let oldest = entries.sorted { $0.value.expires < $1.value.expires }
+      for entry in oldest.prefix(overflow) { entries.removeValue(forKey: entry.key) }
     }
-    entries[id] = Entry(kind: result.kind, confidence: result.confidence, expires: now + 30 * 86400)
+    let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + 30 * 86400)
+    for id in ids { entries[id] = entry }
     tokens += result.tokens
   }
 
@@ -61,6 +64,7 @@ actor JevLearning {
   private var key: String?
   private var pending = [String: JevState]()
   private var order = [String]()
+  private var liveTurns = 0
   private var retry = 0, failures = 0, generation = 0
   private var busy = false
   private var status = JevStatus()
@@ -159,6 +163,7 @@ actor JevLearning {
     key = nil
     order.removeAll()
     pending.removeAll()
+    liveTurns = 0
     do {
       try remove("enabled")
       try remove("hints")
@@ -172,8 +177,9 @@ actor JevLearning {
   }
 
   // Only entries returned by Jev count as known. Never read DevQ's patterns file.
-  private func ingest() {
-    guard let text = try? String(contentsOf: file("inbox"), encoding: .utf8) else { return }
+  private func ingest() -> Set<String> {
+    guard let text = try? String(contentsOf: file("inbox"), encoding: .utf8) else { return [] }
+    var recent = Set<String>()
     for line in text.split(separator: "\n") {
       guard let (id, state) = JevState.parse(line), book.entries[id] == nil else { continue }
       if pending[id] == nil {
@@ -181,22 +187,31 @@ actor JevLearning {
         order.append(id)
       }
       pending[id] = state
+      recent.insert(id)
     }
+    return recent
   }
 
   func tick(now: Int = Int(Date().timeIntervalSince1970)) async -> JevStatus {
     guard let key, status.enabled, exists("enabled") else { return status }
     book.refresh(now)
-    ingest()
+    let recent = ingest()
     guard !busy, now >= retry else { return snapshot() }
     guard book.attempts < JevBook.dailyLimit else {
       status.message = JevError.limit.rawValue
       return snapshot()
     }
-    guard let id = order.first, let state = pending[id] else {
+    // Prefer the current inbox. Reserve every fourth decision for the oldest
+    // pending sample so short jobs still get classified during a sustained burst.
+    let recentID = liveTurns < 3 ? order.first(where: recent.contains) : nil
+    guard let id = recentID ?? order.first, let state = pending[id] else {
+      liveTurns = 0
       status.message = "Listening for workloads"
       return snapshot()
     }
+    // Only the five fields in JevState are sent. Keep independent cache keys
+    // even when multiple pending patterns would send the exact same request.
+    let group = order.filter { pending[$0] == state }
     let current = generation
     busy = true
     defer { busy = false }
@@ -204,9 +219,12 @@ actor JevLearning {
       try chargeAttempt()
       let result = try await classify(state, key)
       guard generation == current, exists("enabled") else { return snapshot() }
-      book.record(result, for: id, now: now)
-      pending.removeValue(forKey: id)
-      order.removeFirst()
+      // Another poll may have updated a sample while the network was busy.
+      let matches = group.filter { pending[$0] == state }
+      book.record(result, for: matches, now: now)
+      for match in matches { pending.removeValue(forKey: match) }
+      order.removeAll { pending[$0] == nil }
+      liveTurns = recentID == nil ? 0 : (liveTurns + 1) % 4
       try saveBook()
       failures = 0
       status.message = order.isEmpty ? "Listening for workloads" : "Classifying workloads"

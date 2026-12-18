@@ -59,7 +59,9 @@ For each new pattern, the menu sends recognized tool and operation labels, round
 
 **Automatic** mode can reserve up to one core or 1/64 of RAM for an unfamiliar worker when both confidence and the winning probability reach 85%. This can affect a wait or a new start for up to four seconds each. The normal observation period, existing forecasts, FIFO, pressure limits and protected sessions still apply. Look for `jev-cpu` or `jev-ram` in `devq status`. **Manual** mode keeps collecting classifications without applying them.
 
-The menu makes one request at a time, up to 5,000 attempts per UTC day. Errors back off while the controller continues locally. Quitting the menu stops requests. Saved hints can still apply until they expire. **Disconnect and remove key** removes the key and disables hints, retaining the local classification history and daily count.
+The menu makes one request at a time, up to 5,000 attempts per UTC day. Pending workloads with identical request data share one call and keep separate cache entries. When there’s a backlog, Jev prioritizes recent workloads and takes the oldest sample every fourth decision. This only affects classification. Worker admission order stays the same.
+
+Errors back off while the controller continues locally. Quitting the menu stops requests. Saved hints can still apply until they expire. **Disconnect and remove key** removes the key and disables hints, retaining the local classification history and daily count.
 
 ## Agent awareness
 

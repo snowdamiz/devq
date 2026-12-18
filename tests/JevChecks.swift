@@ -117,5 +117,41 @@ struct JevChecks {
     capped.refresh(t + 86400)
     precondition(capped.attempts == 0 && capped.tokens == 0)
     print("PASS persisted daily budget caps verification too and resets the next day")
+
+    let queueDir = dir.appendingPathComponent("backlog")
+    try FileManager.default.createDirectory(at: queueDir, withIntermediateDirectories: false)
+    let feed = queueDir.appendingPathComponent("jev-inbox")
+    let backlog = Fake()
+    let learning = backlog.worker(queueDir)
+    _ = await learning.connect("fixture-value")
+    func writeFeed(_ tools: [String]) throws {
+      let lines = tools.enumerated().map { index, tool in
+        "\(String(format: "%016x", index + 10)) \(tool) unknown 32 25 0"
+      }
+      try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: feed, options: .atomic)
+    }
+    try writeFeed(["node", "swiftc", "tsc", "git"])
+    status = await learning.tick(now: t)
+    precondition(status.known == 1 && backlog.requests.last?.tool == "node")
+    let fresh = ["bun", "bun", "bun", "rustc", "clang", "tsgo"]
+    let freshRows = fresh.enumerated().map { index, tool in
+      "\(String(format: "%016x", index + 50)) \(tool) unknown 32 25 0"
+    }
+    try Data(freshRows.joined(separator: "\n").utf8).write(to: feed, options: .atomic)
+    status = await learning.tick(now: t + 1)
+    precondition(backlog.requests.last?.tool == "bun", "live work waited behind departed workers")
+    precondition(status.known == 4 && status.pending == 6 && status.tokens == 3 * 77)
+    precondition(status.calls == 3 && backlog.requests.count == 3)
+    print("PASS one paid request covers three identical live inputs with separate cache entries")
+    for i in 2...4 { status = await learning.tick(now: t + i) }
+    precondition(backlog.requests.suffix(3).map(\.tool) == ["rustc", "swiftc", "clang"])
+    for i in 5...7 { status = await learning.tick(now: t + i) }
+    precondition(status.pending == 0 && status.known == 10 && status.calls == 9)
+    precondition(backlog.requests.suffix(3).map(\.tool) == ["tsgo", "tsc", "git"])
+    let restored = backlog.worker(queueDir)
+    _ = await restored.start()
+    status = await restored.tick(now: t + 8)
+    precondition(status.known == 10 && status.calls == 9 && backlog.requests.count == 9)
+    print("PASS new live requests make progress, periodic FIFO drains old work and grouped entries survive restart")
   }
 }
