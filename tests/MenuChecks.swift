@@ -8,6 +8,11 @@ import Foundation
       PanelPlacement(button: CGRect(x: x, y: 1050, width: 40, height: 30), visible: visible)
     }
     let placement = layout(-520)
+    let host = CGRect(origin: placement.hostOrigin, size: PanelPlacement.contentSize(floating: true))
+    let popover = CGRect(origin: placement.origin, size: PanelPlacement.contentSize(floating: false))
+    precondition(host.height == 596 && popover.height == 578 && host.width == popover.width)
+    precondition(host.maxY == popover.maxY && host.minX == popover.minX)
+    print("PASS widget grows by its control strip while preserving top edge and content height")
     precondition(placement.origin == CGPoint(x: -695, y: 466))
     precondition(layout(-1920).origin.x == -1914)
     precondition(layout(-40).origin.x == -396)

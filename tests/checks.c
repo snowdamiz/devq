@@ -2,6 +2,42 @@
 #include "../src/devq.c"
 #include <assert.h>
 
+static void test_jev(void) {
+  char *av[] = {"bun", "test", "--token", "private"};
+  assert(EQ(operation(4, av), "test") && EQ(tool_label("bun.native"), "bun"));
+  av[1] = "/private/project/command";
+  assert(EQ(operation(4, av), "unknown") && EQ(tool_label("secret-tool"), "other"));
+  ramMiB = 16384;
+  now = 100;
+  advice[0] = (JevHint){.key = 123, .until = 1000, .kind = 'm'};
+  adviceCount = 1;
+  Job j = {.jevKey = 123, .eligible = true, .mem = 32};
+  assert(!suggestion(&j, 900));
+  j.material = true;
+  j.advice = suggestion(&j, 900);
+  assert(j.advice == 'm' && reserve(&j) == 256 && !suggestion(&j, 1000));
+  j.mem = 800;
+  assert(reserve(&j) == 800);
+  for (int i = 0; i < 8; i++) {
+    Job k = j;
+    if (i == 0) k.observing = true;
+    if (i == 1) k.guarded = true;
+    if (i == 2) k.learned = true;
+    if (i == 3) k.seeded = true;
+    if (i == 4) k.child = true;
+    if (i == 5) k.held = true;
+    if (i == 6) k.active = true;
+    if (i == 7) k.jevKey = 456;
+    assert(!suggestion(&k, 900));
+  }
+  advice[0].kind = 'c';
+  assert(suggestion(&j, 900) == 'c');
+  adviceCount = 0;
+  assert(!suggestion(&j, 900));
+  now = 0;
+  puts("PASS Jev hints preserve discovery, real usage, expiry, local learning and protected jobs");
+}
+
 static void test_host(double n, double mem) {
   cores = n;
   ramMiB = mem;
@@ -783,6 +819,7 @@ int main(void) {
   finish(&s);
   assert(pattern(42)->runs == 3);
   test_coverage();
+  test_jev();
   test_protection();
   test_exit_after_snapshot();
   test_compression();

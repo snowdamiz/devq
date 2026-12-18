@@ -84,7 +84,9 @@ typedef struct {
 } Pattern;
 typedef struct {
   pid_t pid, ppid;
-  uint64_t birth, image, key, instance;
+  uint64_t birth, image, key, instance, jevKey;
+  const char *operation;
+  char advice;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;
@@ -153,6 +155,7 @@ static void print_config(FILE *f) {
 #include "meter.h"
 #include "discovery.h"
 #include "trees.h"
+#include "jev.h"
 #include "queue.h"
 #include "report.h"
 #include "client.h"

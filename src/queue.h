@@ -414,6 +414,9 @@ static void collect(void) {
   }
   qsort(jobs, nj, sizeof(Job), cmp);
 }
+static double forecast_memory(const Job *j) {
+  return j->advice == 'm' ? fmax(j->estimateMem, ramMiB / 64) : j->estimateMem;
+}
 static double reserve(Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
@@ -422,7 +425,7 @@ static double reserve(Job *j) {
   if (j->probe && !j->learned && now - j->admitted < 4)
     return fmax(j->mem, ramMiB / 64);
   if (!j->active || now - j->admitted < 4)
-    return fmax(j->mem, j->estimateMem);
+    return fmax(j->mem, forecast_memory(j));
   /* Keep a decaying reservation while a previously fast-growing job ramps. */
   return fmax(j->mem,
               j->estimateMem * exp(-(now - j->admitted - 4) /
@@ -731,7 +734,9 @@ static void schedule(Meter m) {
     if (j->held && j->predictionRevision != learnedRuns)
       predict(j);
     double extra = reserve(j) - (j->held ? j->mem : 0);
-    double demand = fmax(j->cpu, j->estimateCPU);
+    if (j->learned)
+      j->advice = 0;
+    double demand = fmax(j->cpu, j->advice == 'c' ? fmax(1, j->estimateCPU) : j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? (nWaiting ? FIFO : PACE)
                           : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);

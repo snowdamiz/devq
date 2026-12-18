@@ -18,6 +18,7 @@ DevQ starts at login. Click **Q** in the menu bar to see what’s running. Drag 
 - **Jobs** groups automated browsers with their helpers. **Other** shows busy apps and services.
 - **Waiting** shows why a job paused and how long it’s been waiting.
 - Click **Automatic** and choose **Manual** to set your own limits.
+- Optional [Jev learning](docs/README.md#jev-learning) adds workload classifications. Open **… → Jev learning** to connect a TypeSafe key.
 
 <p align="center">
   <img src="docs/menu.png" width="270" alt="DevQ showing Mac CPU usage and three jobs with sample data">

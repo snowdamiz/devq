@@ -1,0 +1,155 @@
+import AppKit
+import SwiftUI
+
+final class JevController: ObservableObject {
+  @Published private(set) var status = JevStatus()
+  @Published private(set) var saving = false
+  private let worker = JevLearning(directory: Local.directory)
+  private var timer: Timer?
+  private var revision = 0
+  private var active: Task<Void, Never>?
+
+  func start() {
+    Task { @MainActor in
+      status = await worker.start()
+      schedule()
+    }
+  }
+
+  private func schedule() {
+    timer?.invalidate()
+    guard status.enabled else { return }
+    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+      self?.poll()
+    }
+    timer?.tolerance = 0.15
+  }
+
+  private func poll() {
+    let stamp = revision
+    let request = Task { @MainActor in
+      let update = await worker.tick()
+      guard stamp == revision, !Task.isCancelled else { return }
+      status = update
+    }
+    if active == nil {
+      active = request
+      Task { @MainActor in
+        await request.value
+        if revision == stamp { active = nil }
+      }
+    }
+  }
+
+  func configure(_ key: String?) {
+    guard !saving else { return }
+    saving = true
+    revision += 1
+    timer?.invalidate()
+    active?.cancel()
+    active = nil
+    Task { @MainActor in
+      if let key { status = await worker.connect(key) }
+      else { status = await worker.disconnect() }
+      saving = false
+      schedule()
+    }
+  }
+}
+
+struct JevSettings: View {
+  @ObservedObject var controller: JevController
+  let back: () -> Void
+  @State private var key = ""
+  private var status: JevStatus { controller.status }
+
+  private func number(_ value: Int, _ name: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(name).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+      Text(value, format: .number).font(.system(size: 23, weight: .semibold, design: .rounded))
+    }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      HStack {
+        Button(action: back) {
+          Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
+            .frame(width: 28, height: 28).background(.primary.opacity(0.07), in: Circle())
+        }.buttonStyle(.plain).help("Back to DevQ")
+        HStack {
+          Text("Jev learning").font(.system(size: 19, weight: .semibold))
+          Spacer()
+        }.frame(height: 36).overlay { DragSurface() }
+      }
+      VStack(alignment: .leading, spacing: 10) {
+        Label(status.enabled ? "Workload classifications" : "Learn across projects",
+              systemImage: "square.stack.3d.up.fill").font(.headline).foregroundStyle(iris)
+        if status.enabled {
+          HStack {
+            number(status.known, "Classified")
+            number(status.pending, "Pending")
+            number(status.calls, "Calls today")
+          }
+          Divider()
+          Text("\(status.memory) memory hints · \(status.cpu) CPU hints")
+          Text("\(status.tokens.formatted()) input tokens today")
+            .foregroundStyle(.secondary)
+        } else {
+          Text("Jev classifies each distinct background workload DevQ sees, including jobs it already knows. New classifications are saved on this Mac for 30 days.")
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(16).modifier(GlassCard())
+      VStack(alignment: .leading, spacing: 7) {
+        Label("What goes to TypeSafe", systemImage: "lock.shield")
+          .font(.headline)
+        Text("Recognized tool and operation labels, rounded CPU and memory peaks, and whether a process started children. Unknown names stay private.")
+        Text("Commands, paths, project IDs and environment values stay on this Mac.")
+          .foregroundStyle(.secondary)
+      }
+      if !status.enabled {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("TypeSafe API key").font(.headline)
+            Spacer()
+            Link("Get a key ↗", destination: URL(string: "https://console.typesafe.ai/keys")!)
+          }
+          SecureField("Paste key", text: $key).textFieldStyle(.roundedBorder)
+            .onSubmit { if !key.isEmpty { connect() } }
+          Text("Saved in Keychain after one test request. Usage is billed by TypeSafe. Up to 5,000 calls per day.")
+            .font(.callout).foregroundStyle(.secondary)
+        }
+      } else {
+        Text("Automatic mode can use high-confidence hints until a local forecast is available. The queue works offline. The daily limit resets at midnight UTC.")
+          .foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 0)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 6) {
+          if controller.saving {
+            ProgressView().controlSize(.small)
+            Text(status.enabled ? "Disconnecting…" : "Verifying key…")
+          } else {
+            Text(status.message)
+          }
+        }.font(.callout).foregroundStyle(.secondary)
+        HStack {
+          Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
+          Spacer()
+          if status.enabled {
+            Button("Disconnect and remove key") { controller.configure(nil) }
+          } else {
+            Button("Verify and enable", action: connect)
+              .buttonStyle(.borderedProminent).disabled(key.isEmpty)
+          }
+        }
+      }
+    }
+    .font(.system(size: 13)).fixedSize(horizontal: false, vertical: false)
+    .disabled(controller.saving)
+  }
+
+  private func connect() {
+    controller.configure(key)
+    key = ""
+  }
+}

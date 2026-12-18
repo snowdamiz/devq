@@ -3,7 +3,13 @@ import Foundation
 
 struct PanelPlacement {
   static let size = CGSize(width: 390, height: 578)
+  static let extraHeight: CGFloat = 18
+  static func contentSize(floating: Bool) -> CGSize {
+    CGSize(width: size.width, height: size.height + (floating ? extraHeight : 0))
+  }
   let origin: CGPoint
+  // Keep the transparent host still while the visible surface expands below the grip.
+  var hostOrigin: CGPoint { CGPoint(x: origin.x, y: origin.y - Self.extraHeight) }
 
   init(button: CGRect, visible: CGRect) {
     let x = min(button.midX - Self.size.width / 2, visible.maxX - Self.size.width - 6)

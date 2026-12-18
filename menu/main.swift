@@ -8,6 +8,17 @@ final class DashboardPanel: NSPanel {
   var cancel: () -> Void = {}
 
   override func cancelOperation(_ sender: Any?) { cancel() }
+
+  // Accessory apps have no Edit menu to route Command-V to the secure editor.
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+      event.charactersIgnoringModifiers == "v", let editor = firstResponder as? NSTextView,
+      editor.isEditable {
+      editor.paste(nil)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
 }
 
 final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -17,7 +28,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var renderWindow: NSWindow?
   var host: NSHostingController<PopoverView>!
   private let panel = DashboardPanel(
-    contentRect: NSRect(origin: .zero, size: PanelPlacement.size),
+    contentRect: NSRect(origin: .zero, size: PanelPlacement.contentSize(floating: true)),
     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
   private var anchor: PanelPlacement?
 
@@ -48,6 +59,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     model.quit = { NSApp.terminate(nil) }
     host = NSHostingController(rootView: PopoverView(model: model))
+    host.sizingOptions = []
     panel.isFloatingPanel = true
     panel.level = .floating
     panel.hidesOnDeactivate = false
@@ -63,7 +75,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     panel.delegate = self
     panel.cancel = { [weak self] in
       guard let self else { return }
-      if self.model.editing && !self.model.applying {
+      if self.model.configuringJev {
+        self.model.configuringJev = false
+      } else if self.model.editing && !self.model.applying {
         self.model.editing = false
       } else if !self.model.applying {
         self.dismiss()
@@ -81,7 +95,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
       model.tab = model.current.initialTab
       let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor })
       let panel = NSWindow(
-        contentRect: NSRect(x: 120, y: 140, width: 390, height: 578), styleMask: .borderless,
+        contentRect: NSRect(origin: CGPoint(x: 120, y: 140), size: PanelPlacement.size), styleMask: .borderless,
         backing: .buffered, defer: false, screen: screen)
       renderWindow = panel
       panel.isOpaque = false
@@ -95,6 +109,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.capture(URL(fileURLWithPath: args[2]), step: 0)
       }
     } else {
+      model.jev.start()
       panel.contentViewController = host
       if args.contains("--show") {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() }
@@ -110,7 +125,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     model.open = true
     model.refresh(true)
     if !model.editing { model.tab = model.current.initialTab }
-    panel.setFrameOrigin(placement.origin)
+    panel.setFrame(NSRect(origin: placement.hostOrigin, size: PanelPlacement.contentSize(floating: true)),
+                   display: false)
     anchor = placement
     panel.makeKeyAndOrderFront(nil)
   }
@@ -125,10 +141,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   func windowDidMove(_ notification: Notification) {
-    guard panel.isVisible, let anchor, anchor.hasDetached(at: panel.frame.origin) else { return }
+    let origin = CGPoint(x: panel.frame.minX, y: panel.frame.maxY - PanelPlacement.size.height)
+    guard panel.isVisible, let anchor, anchor.hasDetached(at: origin) else { return }
     self.anchor = nil
     let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    withAnimation(reduce ? nil : .easeOut(duration: 0.15)) { model.floating = true }
+    withAnimation(reduce ? nil : .easeOut(duration: 0.18)) { model.floating = true }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.panel.invalidateShadow() }
   }
 
   func windowDidResignKey(_ notification: Notification) {
@@ -141,13 +159,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     anchor = nil
     panel.orderOut(nil)
     model.floating = false
+    model.configuringJev = false
     if !model.applying { model.editing = false }
   }
 
   // Snapshot the real hosting view only. No desktop capture or fixture data.
   func capture(_ folder: URL, step: Int) {
-    let names = ["overview", "widget", "tuning", "light"]
+    let names = ["overview", "widget", "tuning", "light", "jev"]
     model.floating = step == 1
+    renderWindow?.setContentSize(PanelPlacement.contentSize(floating: model.floating))
+    model.configuringJev = step == 4
     if step == 2 {
       model.edit()
       model.manual = true

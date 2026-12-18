@@ -103,6 +103,8 @@ static void other_activity(FILE *out, const Other top[8]) {
 static const char *prediction(Job *j) {
   if (j->launch)
     return "launch";
+  if (j->advice)
+    return j->advice == 'm' ? "jev-ram" : "jev-cpu";
   return j->learned ? "learned" : j->seeded ? "hint" : "sample";
 }
 static const char *const thermalNames[] = {"nominal", "fair", "serious", "critical"};
@@ -193,14 +195,14 @@ static void status(FILE *out, Meter m) {
     if (j->held || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
-            j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);
+            j->cpu, j->mem, prediction(j), forecast_memory(j), j->exe);
     fputc('\n', out);
   }
   for (int i = 0; i < nWaiting; i++) {
     Job *j = line[i];
     fprintf(out, "%5d  waiting         0.00  %5.0f  %-7s %6.0fM  %s  #%d  %.1fs  %s\n",
             j->pid, j->mem, prediction(j),
-            j->estimateMem, j->exe, j->position, now - j->queued, reasons[j->delay]);
+            forecast_memory(j), j->exe, j->position, now - j->queued, reasons[j->delay]);
   }
   other_activity(out, top);
 }

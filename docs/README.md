@@ -49,6 +49,18 @@ DevQ continues reacting to live measurements in both modes. Manual mode saves th
 
 The menu is optional. On an existing DevQ 2 installation, run only `sh menu/install.sh` from this checkout. It builds locally for Apple silicon using the macOS SDK and Swift compiler, ad hoc signs `~/Applications/DevQ.app` and starts it on login via `~/Library/LaunchAgents/local.devq.menu.plist`. No administrator account is needed. The installer refuses to overwrite an existing menu installation. Quitting the menu leaves the queue running. Reopen the menu from Applications. To build without installing, use `sh menu/build.sh`. A separate Codex review schedule is not required or created.
 
+## Jev learning
+
+DevQ runs locally by default. To add [TypeSafe’s Jev](https://docs.typesafe.ai/introduction/quickstart), open **… → Jev learning** in the menu, paste a [TypeSafe API key](https://console.typesafe.ai/keys) and choose **Verify and enable**. DevQ sends one synthetic check and saves a working key in your login Keychain. TypeSafe [bills for input tokens](https://typesafe.ai/pricing). Review its [retention settings](https://help.typesafe.ai/articles/5974925716) before connecting.
+
+The menu starts a separate classification history. It includes each distinct background workload the controller sees, including existing jobs, light workers, local predictions, optional profiles and automated browser groups. Personal apps, agent sessions, system processes and jobs that finish between scans remain outside this feed. DevQ never uploads its old history.
+
+For each new pattern, the menu sends recognized tool and operation labels, rounded peak CPU and memory and whether the process spawned children. Other names use generic labels. Commands, paths, environment variables, process IDs and local hashes stay private. Jev returns a [Choice](https://docs.typesafe.ai/primitives/choice) using `jev-latest`. The local cache holds up to 4,096 classifications for 30 days. Matching jobs reuse the answer. New checkouts learn independently.
+
+**Automatic** mode can reserve up to one core or 1/64 of RAM for an unfamiliar worker when both confidence and the winning probability reach 85%. This can affect a wait or a new start for up to four seconds each. The normal observation period, existing forecasts, FIFO, pressure limits and protected sessions still apply. Look for `jev-cpu` or `jev-ram` in `devq status`. **Manual** mode keeps collecting classifications without applying them.
+
+The menu makes one request at a time, up to 5,000 attempts per UTC day. Errors back off while the controller continues locally. Quitting the menu stops requests. Saved hints can still apply until they expire. **Disconnect and remove key** removes the key and disables hints, retaining the local classification history and daily count.
+
 ## Agent awareness
 
 Run `devq run --help` or `devq why --help` for usage. To pass a help flag to a command, use `devq run -- COMMAND --help`.

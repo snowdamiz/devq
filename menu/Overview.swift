@@ -17,6 +17,8 @@ final class Dashboard: ObservableObject {
   @Published var manual = false
   @Published var fields = [String]()
   @Published var editing = false
+  @Published var configuringJev = false
+  let jev = JevController()
   @Published var floating = false
   @Published var message: String?
   @Published var applying = false

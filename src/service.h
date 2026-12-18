@@ -98,6 +98,8 @@ int main(int argc, char **argv) {
     errors = 0;
     Meter m = measure(lag);
     collect();
+    if (!dry)
+      jev_tick(m);
     previousScan = scan;
     schedule(m);
     if (dry && now - booted >= OBSERVE + .3) {

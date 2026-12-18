@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private struct DragSurface: NSViewRepresentable {
+struct DragSurface: NSViewRepresentable {
   final class Handle: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func mouseDown(with event: NSEvent) {
@@ -27,7 +27,7 @@ private struct Grip: View {
       .fill(.primary.opacity(hovering ? 0.42 : 0.22))
       .frame(width: hovering ? 40 : 32, height: 4)
       .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
-      .frame(maxWidth: .infinity).frame(height: 17)
+      .frame(maxWidth: .infinity).frame(height: floating ? 17 + PanelPlacement.extraHeight : 17)
       .overlay { DragSurface() }
       .onHover { hovering = $0 }
       .help(floating ? "Drag to move DevQ" : "Drag out to keep DevQ floating")
@@ -125,7 +125,6 @@ struct Tuning: View {
           .disabled(!valid || !changed || !model.current.online)
           .opacity(valid && changed && model.current.online ? 1 : 0.42)
       }.frame(height: 36)
-        .offset(y: model.floating ? 9 : 0)
       HStack(spacing: 2) {
         ForEach([false, true], id: \.self) { option in
           let chosen = option == model.manual
@@ -243,9 +242,11 @@ struct PopoverView: View {
             "\(snap.cores) cores · \(Int(snap.ram)) GB RAM · Load \(String(format:"%.1f",snap.load))"
           )
           Text("Thermal state · \(snap.thermal.capitalized)")
-          Text("\(snap.learned) learned patterns")
+          Text("\(snap.learned) local patterns")
           Divider()
         }
+        Button("Jev learning…") { model.configuringJev = true }
+        Divider()
         Button("Open DevQ folder") { NSWorkspace.shared.open(Local.directory) }
         Button("Open guide") {
           NSWorkspace.shared.open(Local.home.appendingPathComponent(".local/share/devq/README.md"))
@@ -257,7 +258,6 @@ struct PopoverView: View {
           width: 24, height: 24)
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More options")
     }
-    .offset(y: model.floating ? 9 : 0)
   }
   var overview: some View {
     VStack(spacing: 0) {
@@ -306,13 +306,16 @@ struct PopoverView: View {
   }
   var body: some View {
     Group {
-      if model.editing, let policy = model.policy {
+      if model.configuringJev {
+        JevSettings(controller: model.jev) { model.configuringJev = false }
+      } else if model.editing, let policy = model.policy {
         Tuning(model: model, policy: policy)
       } else {
         overview
       }
-    }.padding(.horizontal, 21).padding(.top, 17).padding(.bottom, 17)
+    }.padding(.horizontal, 21).padding(.vertical, 17)
       .frame(width: PanelPlacement.size.width, height: PanelPlacement.size.height, alignment: .top)
+      .padding(.top, model.floating ? PanelPlacement.extraHeight : 0)
       .overlay(alignment: .top) { Grip(floating: model.floating) }
       .overlay(alignment: .topLeading) {
         if model.floating {
@@ -322,7 +325,7 @@ struct PopoverView: View {
               .foregroundStyle(.secondary)
               .frame(width: 24, height: 24).contentShape(Circle())
           }.buttonStyle(.plain).help("Close widget").accessibilityLabel("Close widget")
-            .keyboardShortcut("w").padding(.leading, 6).padding(.top, 4).transition(.opacity)
+            .keyboardShortcut("w").padding(.leading, 7).padding(.top, 6).transition(.opacity)
         }
       }
       .background {
@@ -344,6 +347,7 @@ struct PopoverView: View {
         RoundedRectangle(cornerRadius: 20, style: .continuous)
           .strokeBorder(.primary.opacity(0.13), lineWidth: 0.75).allowsHitTesting(false)
       }
+      .frame(maxHeight: .infinity, alignment: .top)
   }
 }
 

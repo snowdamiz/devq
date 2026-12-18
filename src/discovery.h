@@ -194,6 +194,19 @@ static bool test_command(const char *exe, int ac, char **av) {
       return false;
   return true;
 }
+/* Only fixed labels can cross the optional classifier boundary. */
+static const char *operation(int ac, char **av) {
+  if (ac < 2)
+    return "unknown";
+  static const char *const verbs[] = {"build", "test", "check", "compile", "lint", "install",
+                                      "fetch", "clone", "run", "bundle", "typecheck", "format", "link"};
+  for (size_t i = 0; i < COUNT(verbs); i++)
+    if (EQ(av[1], verbs[i]))
+      return verbs[i];
+  if (IS(av[1], "-e", "--eval", "-c") || (ac > 2 && EQ(av[2], "--eval")))
+    return "evaluate";
+  return "unknown";
+}
 static bool identify(Job *j, const char *path, bool browser) {
   static char buf[1048576];
   char *av[48];
@@ -243,7 +256,10 @@ static bool identify(Job *j, const char *path, bool browser) {
   }
   if (ok) {
     j->image = tag(path, strlen(path));
-    j->key = local_key(j->pid, signature(j->exe, ac, av));
+    uint64_t shape = signature(j->exe, ac, av);
+    j->key = local_key(j->pid, shape);
+    j->jevKey = j->key ? j->key : shape;
+    j->operation = operation(ac, av);
   }
   memset_s(buf, sizeof(buf), 0, len);
   return ok;
