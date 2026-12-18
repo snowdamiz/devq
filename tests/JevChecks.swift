@@ -355,7 +355,27 @@ struct JevChecks {
     precondition(tasks[0].context?.childExecutables == [tasks[2].executable])
     precondition(tasks[1].context?.command.contains("--stdio") == true)
     print("PASS browser driver, persistent service and engine provide distinct evidence to one Jev question")
-    for row in [generic, service, app, module, terminal, script, watch, server, driver, listener, browser] {
+    let renderer = "\(id)\tExample Helper (Renderer)\tExample\t01000\t1\targv1\t--type --lang --no-sandbox\t\t110000\t\tlaunchd"
+    let helperState = JevState.parse(Substring(renderer))!.1
+    precondition(helperState.appBundle && !helperState.hasChildren)
+    precondition(helperState.context?.command.contains("--type") == true)
+    for refine in [false, true] {
+      var prompt: NSDictionary?
+      for input in [driver, browser, renderer] {
+        let state = JevState.parse(Substring(input))!.1
+        let request = try JevAPI.request(state, key: "fixture", reviewParent: refine)
+        let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        let encoded = payload["state"] as! [String: Any]
+        let facts = encoded["context"] as! [String: Any]
+        precondition(facts["childExecutables"] as? [String] == state.context?.childExecutables)
+        precondition(facts["command"] as? String == state.context?.command)
+        let current = payload["questions"] as! NSDictionary
+        if let prompt { precondition(prompt.isEqual(current)) }
+        prompt = current
+      }
+    }
+    print("PASS automation scripts, browser engines and renderer helpers keep their own evidence on both Jev passes")
+    for row in [generic, service, app, module, terminal, script, watch, server, driver, listener, browser, renderer] {
       let rich = JevState.parse(Substring(row))!.1
       let request = try JevAPI.request(rich, key: "fixture-value")
       let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
