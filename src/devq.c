@@ -87,6 +87,8 @@ typedef struct {
   uint64_t birth, image, key, instance, jevKey;
   const char *operation;
   char advice;
+  double adviceSince;
+  bool jevApplied, jevDelayed;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;

@@ -22,20 +22,96 @@ static void test_jev(void) {
     Job k = j;
     if (i == 0) k.observing = true;
     if (i == 1) k.guarded = true;
-    if (i == 2) k.learned = true;
+    if (i == 2) k.priorityOnly = true;
     if (i == 3) k.seeded = true;
     if (i == 4) k.child = true;
-    if (i == 5) k.held = true;
+    if (i == 5) k.adviceSince = now - 4;
     if (i == 6) k.active = true;
     if (i == 7) k.jevKey = 456;
     assert(!suggestion(&k, 900));
   }
   advice[0].kind = 'c';
   assert(suggestion(&j, 900) == 'c');
+  advice[0].kind = 'C';
+  j.held = true;
+  j.queued = now - 600;
+  assert(!suggestion(&j, 900));
+  j.learned = true;
+  j.estimateCPU = .7;
+  j.advice = suggestion(&j, 900);
+  assert(j.advice == 'c' && cpu_demand(&j) == 1);
+  j.estimateCPU = 3;
+  assert(cpu_demand(&j) == 3);
+  j.learned = false;
+  j.peakCPU = .5;
+  assert(suggestion(&j, 900) == 'c');
+  advice[0].kind = 'M';
+  j.mem = j.peakMem = 127;
+  assert(!suggestion(&j, 900));
+  j.peakMem = 128;
+  j.advice = suggestion(&j, 900);
+  assert(j.advice == 'm' && reserve(&j) == 256);
+  j.learned = true;
+  j.estimateMem = 900;
+  assert(reserve(&j) == 900);
+  puts("PASS majority advice requires corroboration and preserves stronger measured forecasts");
   adviceCount = 0;
   assert(!suggestion(&j, 900));
   now = 0;
   puts("PASS Jev hints preserve discovery, real usage, expiry, local learning and protected jobs");
+}
+
+static void test_jev_decisions(void) {
+  int cwd = open(".", O_RDONLY);
+  char dir[] = "/tmp/devq-sandbox-jev-XXXXXX";
+  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
+  dry = false;
+  cores = 2;
+  ramMiB = 16384;
+  cfg = defaults(cores, ramMiB);
+  now = 1000;
+  lastAdmission = now - 2.6;
+  nLaunches = nBrowsers = 0;
+  browserCPU = browserMem = browserCold = 0;
+  jevForecasts = jevDelays = 0;
+  Meter m = {.pressure = 1, .level = .4, .pace = 2.5, .cpu = .98, .budget = 8000};
+  Job head = {.pid = getpid(), .held = true, .eligible = true, .material = true, .priority = true,
+              .ticket = 1, .queued = now - 90, .estimateCPU = 1.6, .mem = 100,
+              .predictionRevision = learnedRuns};
+  nj = 2;
+  jobs[0] = (Job){.material = true, .eligible = true, .active = true, .priority = true,
+                  .admitted = now - 2.6, .cpu = .1, .advice = 'c'};
+  jobs[1] = head;
+  schedule(m);
+  schedule(m);
+  assert(jobs[1].held && jobs[1].delay == CPU && jevForecasts == 1 && jevDelays == 1);
+  jobs[0].advice = 0;
+  schedule(m);
+  assert(jobs[1].active && !jobs[1].held);
+  puts("PASS active CPU hint changes a real admission across scans and counts one delay per worker");
+
+  now += 10;
+  m = (Meter){.pressure = 2, .budget = 200};
+  jevForecasts = jevDelays = 0;
+  jobs[0] = head;
+  jobs[0].estimateMem = 300;
+  jobs[1] = head;
+  jobs[1].ticket = 2;
+  jobs[1].advice = 'm';
+  schedule(m);
+  assert(jobs[1].delay == FIFO && !jobs[1].adviceSince && !jevForecasts && !jevDelays);
+  now += 10;
+  jobs[0] = jobs[1];
+  nj = 1;
+  schedule(m);
+  assert(jobs[0].delay == MEMORY && jobs[0].adviceSince == now && jevForecasts == 1 && jevDelays == 1);
+  now += 4;
+  jobs[0].advice = 0;
+  schedule(m);
+  assert(jobs[0].active && !jobs[0].held);
+  assert(!unlink("held") && fchdir(cwd) == 0 && !rmdir(dir));
+  close(cwd);
+  puts("PASS FIFO wait preserves the RAM hint window and it changes only the head decision");
 }
 
 static void test_host(double n, double mem) {
@@ -827,6 +903,7 @@ int main(void) {
   test_recovery();
   test_backfill();
   test_stalled_queue();
+  test_jev_decisions();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

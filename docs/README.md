@@ -57,7 +57,11 @@ The menu starts a separate classification history. It includes each distinct bac
 
 For each new pattern, the menu sends recognized tool and operation labels, rounded peak CPU and memory and whether the process spawned children. Other names use generic labels. Commands, paths, environment variables, process IDs and local hashes stay private. Jev returns a [Choice](https://docs.typesafe.ai/primitives/choice) using `jev-latest`. The local cache holds up to 4,096 classifications for 30 days. Matching jobs reuse the answer. New checkouts learn independently.
 
-**Automatic** mode can reserve up to one core or 1/64 of RAM for an unfamiliar worker when both confidence and the winning probability reach 85%. This can affect a wait or a new start for up to four seconds each. The normal observation period, existing forecasts, FIFO, pressure limits and protected sessions still apply. Look for `jev-cpu` or `jev-ram` in `devq status`. **Manual** mode keeps collecting classifications without applying them.
+**Automatic** mode uses Jev to fill gaps in CPU and memory forecasts. Both confidence and the winning probability must exceed 50%. Below 85%, DevQ also requires a matching measurement from this worker or a previous run of the same pattern. Routine and uncertain answers never affect admission.
+
+Jev can raise a reservation to one core or 1/64 of RAM. It cannot lower measured usage or a local forecast. Its four-second window starts when the worker reaches the front of the queue. A separate four seconds cover startup. FIFO order, observation, thermal and memory limits, and protected sessions still apply. **Manual** mode collects answers without using them.
+
+**Jev learning** shows how many workers had a forecast changed and how many would have started sooner without a Jev reservation. Each count includes a worker at most once per controller run. `devq status` shows the counters and labels matching hints as `jev-cpu` or `jev-ram`.
 
 The menu makes one request at a time, up to 5,000 attempts per UTC day. Pending workloads with identical request data share one call and keep separate cache entries. When there’s a backlog, Jev prioritizes recent workloads and takes the oldest sample every fourth decision. This only affects classification. Worker admission order stays the same.
 

@@ -65,6 +65,7 @@ struct Snapshot {
   var cpu = 0.0, load = 0.0, swap = 0.0, swapUsed = 0.0, lag = 0.0, budget = 0.0
   var pressure = 0, learned = 0, cores = 0
   var completedPerMinute: Int?
+  var jevForecasts: Int?, jevDelays: Int?
   var ram = 0.0, jobCPU = 0.0, charged = 0.0
   var systemCPU: Double?
   var otherCPU = 0.0
@@ -133,6 +134,11 @@ struct Snapshot {
     if let i = metrics[3].firstIndex(of: "Completed/min"), i + 1 < metrics[3].count,
       let count = Int(metrics[3][i + 1]), count >= 0 {
       completedPerMinute = count
+    }
+    for i in metrics[3].indices where metrics[3][i] == "Jev" && i + 2 < metrics[3].count {
+      guard let count = Int(metrics[3][i + 2]), count >= 0 else { continue }
+      if metrics[3][i + 1] == "forecasts" { jevForecasts = count }
+      if metrics[3][i + 1] == "delays" { jevDelays = count }
     }
     learned = Int(metrics[4][7]) ?? 0
     workers = lines.dropFirst(6).compactMap(Worker.init)

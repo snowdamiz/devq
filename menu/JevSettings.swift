@@ -59,6 +59,7 @@ final class JevController: ObservableObject {
 
 struct JevSettings: View {
   @ObservedObject var controller: JevController
+  let snapshot: Snapshot
   let back: () -> Void
   @State private var key = ""
   private var status: JevStatus { controller.status }
@@ -93,6 +94,10 @@ struct JevSettings: View {
           }
           Divider()
           Text("\(status.memory) memory hints · \(status.cpu) CPU hints")
+          if snapshot.online, let forecasts = snapshot.jevForecasts, let delays = snapshot.jevDelays {
+            Text("\(forecasts) forecasts changed · \(delays) jobs delayed")
+              .help("Since DevQ started. A delay counts once per job, only when the same readings without Jev would have allowed it to start.")
+          }
           Text("\(status.tokens.formatted()) input tokens today")
             .foregroundStyle(.secondary)
         } else {
@@ -119,7 +124,7 @@ struct JevSettings: View {
             .font(.callout).foregroundStyle(.secondary)
         }
       } else {
-        Text("Automatic mode can use high-confidence hints until a local forecast is available. The queue works offline. The daily limit resets at midnight UTC.")
+        Text("Automatic mode checks weaker hints against measured usage. Queue counts reset when the controller restarts. Calls reset at midnight UTC.")
           .foregroundStyle(.secondary)
       }
       Spacer(minLength: 0)

@@ -6,10 +6,12 @@ struct JevBook: Codable {
     let confidence: Double
     let expires: Int
     var hint: String? {
-      guard confidence >= 0.85 else { return nil }
+      // The score is the lower of choice probability and model confidence.
+      // An uppercase hint requires independent evidence from the controller.
+      guard confidence > 0.5, confidence <= 1 else { return nil }
       switch kind {
-      case .memory: return "m"
-      case .cpu: return "c"
+      case .memory: return confidence >= 0.85 ? "m" : "M"
+      case .cpu: return confidence >= 0.85 ? "c" : "C"
       default: return nil
       }
     }
@@ -91,9 +93,12 @@ actor JevLearning {
     }
     book.refresh(now)
   }
+  private func publishHints() throws {
+    try Data(book.hints.utf8).write(to: file("hints"), options: .atomic)
+  }
   private func saveBook() throws {
     try JSONEncoder().encode(book).write(to: file("v1.json"), options: .atomic)
-    try Data(book.hints.utf8).write(to: file("hints"), options: .atomic)
+    try publishHints()
   }
   private func chargeAttempt() throws {
     guard book.attempts < JevBook.dailyLimit else { throw JevError.limit }
@@ -105,8 +110,8 @@ actor JevLearning {
   private func snapshot() -> JevStatus {
     status.known = book.entries.count
     status.pending = pending.count
-    status.memory = book.entries.values.filter { $0.hint == "m" }.count
-    status.cpu = book.entries.values.filter { $0.hint == "c" }.count
+    status.memory = book.entries.values.filter { $0.kind == .memory && $0.hint != nil }.count
+    status.cpu = book.entries.values.filter { $0.kind == .cpu && $0.hint != nil }.count
     status.calls = book.attempts
     status.tokens = book.tokens
     return status
@@ -117,6 +122,8 @@ actor JevLearning {
     status.enabled = true
     do {
       try loadBook(Int(Date().timeIntervalSince1970))
+      // Re-evaluate the local book on upgrades, even if no new job arrives.
+      try publishHints()
       key = try readKey()
       status.message = "Listening for workloads"
     } catch {

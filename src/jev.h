@@ -15,6 +15,7 @@ static JevSample samples[MAXJ];
 static JevHint advice[MAXP];
 static int sampleCount, adviceCount;
 static ino_t adviceFile;
+static unsigned long jevForecasts, jevDelays;
 
 static const char *tool_label(const char *exe) {
   static const char *const tools[] = {
@@ -86,7 +87,8 @@ static void read_advice(void) {
   while (adviceCount < MAXP && fgets(line, sizeof(line), f)) {
     JevHint h;
     if (sscanf(line, "%16llx %c %lld %c", &h.key, &h.kind, &h.until, &extra) == 3 &&
-        h.key && (h.kind == 'm' || h.kind == 'c') && h.until > t && h.until <= t + 30 * 86400)
+        h.key && (h.kind == 'm' || h.kind == 'c' || h.kind == 'M' || h.kind == 'C') &&
+        h.until > t && h.until <= t + 30 * 86400)
       advice[adviceCount++] = h;
   }
   if (ferror(f))
@@ -100,13 +102,34 @@ static void read_advice(void) {
 /* Suggestions can only add a small reservation after normal observation.
    They cannot make a job parkable, skip a ticket or permanently block it. */
 static char suggestion(const Job *j, long long t) {
-  if (!adviceCount || !j->material || j->observing || j->learned || j->seeded || !j->eligible ||
-      j->guarded || j->priorityOnly || j->child || (j->held && now - j->queued >= 4) ||
+  if (!adviceCount || !j->material || j->observing || j->seeded || !j->eligible ||
+      j->guarded || j->priorityOnly || j->child || j->pending ||
+      (!j->active && j->adviceSince > 0 && now - j->adviceSince >= 4) ||
       (j->active && now - j->admitted >= 4))
     return 0;
   JevHint key = {.key = j->jevKey};
   const JevHint *h = bsearch(&key, advice, adviceCount, sizeof(*advice), hint_order);
-  return h && h->until > t ? h->kind : 0;
+  if (!h || h->until <= t)
+    return 0;
+  // Local predictions are floors. A majority choice below 85% needs a
+  // matching measurement here or in a completed run of this exact pattern.
+  double cpu = fmax(j->peakCPU, j->learned ? j->estimateCPU : 0);
+  double mem = fmax(j->peakMem, j->learned ? j->estimateMem : 0);
+  if (h->kind == 'C')
+    return cpu >= .5 ? 'c' : 0;
+  if (h->kind == 'M')
+    return mem >= ramMiB / 128 ? 'm' : 0;
+  return h->kind;
+}
+static void record_jev(Job *j, bool changed, bool delayed) {
+  if (changed && !j->jevApplied) {
+    j->jevApplied = true;
+    jevForecasts++;
+  }
+  if (delayed && !j->jevDelayed) {
+    j->jevDelayed = true;
+    jevDelays++;
+  }
 }
 static void jev_tick(Meter m) {
   static double published = -10;

@@ -153,5 +153,28 @@ struct JevChecks {
     status = await restored.tick(now: t + 8)
     precondition(status.known == 10 && status.calls == 9 && backlog.requests.count == 9)
     print("PASS new live requests make progress, periodic FIFO drains old work and grouped entries survive restart")
+
+    var cached = JevBook()
+    cached.refresh(t)
+    let scores: [(JevKind, Double, String?)] = [
+      (.cpu, 0.5, nil), (.memory, 0.49, nil), (.uncertain, 0.9, nil), (.routine, 1, nil),
+      (.cpu, 0.51, "C"), (.memory, 0.84, "M"), (.cpu, 0.85, "c"), (.memory, 0.99, "m")
+    ]
+    for (index, value) in scores.enumerated() {
+      let entry = JevBook.Entry(kind: value.0, confidence: value.1, expires: t + 500)
+      precondition(entry.hint == value.2)
+      cached.entries[String(format: "%016x", index + 1)] = entry
+    }
+    cached.tokens = 99
+    cached.attempts = 3
+    try JSONEncoder().encode(cached).write(to: file("jev-v1.json"))
+    try Data().write(to: file("jev-enabled"))
+    try Data("outdated".utf8).write(to: file("jev-hints"))
+    let migrated = await backlog.worker(dir).start()
+    let hintsAfter = try String(contentsOf: file("jev-hints"))
+    precondition(migrated.memory == 2 && migrated.cpu == 2 && migrated.known == 8)
+    precondition(migrated.calls == 3 && migrated.tokens == 99 && backlog.requests.count == 9)
+    precondition(Set(hintsAfter.split(separator: "\n")) == Set(cached.hints.split(separator: "\n")))
+    print("PASS restart republishes both hint tiers without new requests or trusting weak choices")
   }
 }

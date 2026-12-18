@@ -173,9 +173,10 @@ static void status(FILE *out, Meter m) {
           m.budget / 1024, spacing, thermalNames[m.power.thermal], protection(m));
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
-          "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   Completed/min %u\n",
+          "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   "
+          "Jev forecasts %lu   Jev delays %lu   Completed/min %u\n",
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes,
-          completed_minute(completion_second(), 0));
+          jevForecasts, jevDelays, completed_minute(completion_second(), 0));
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"

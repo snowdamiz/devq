@@ -417,6 +417,12 @@ static void collect(void) {
 static double forecast_memory(const Job *j) {
   return j->advice == 'm' ? fmax(j->estimateMem, ramMiB / 64) : j->estimateMem;
 }
+static double cpu_demand(const Job *j) {
+  // Before launch use the local forecast. Once running, keep Jev's short
+  // ramp reservation between scans, always charging at least actual usage.
+  double demand = j->active ? j->cpu : fmax(j->cpu, j->estimateCPU);
+  return j->advice == 'c' ? fmax(1, demand) : demand;
+}
 static double reserve(Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
@@ -647,6 +653,7 @@ static void schedule(Meter m) {
   double runningFills = 0, room = 0;
   uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
+  double jevMem = 0, jevCPU = 0;
   double cold = browserCold, parents = 0;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
@@ -679,12 +686,20 @@ static void schedule(Meter m) {
     }
     if (j->active) {
       double charge = reserve(j);
+      if (j->advice) {
+        Job local = *j;
+        local.advice = 0;
+        double memory = charge - reserve(&local), coresAdded = cpu_demand(j) - j->cpu;
+        jevMem += memory;
+        jevCPU += coresAdded;
+        record_jev(j, memory > 0 || coresAdded > 0, false);
+      }
       used += charge;
       if (j->backfilled)
         runningFills += charge;
       if (j->adjusted || j->backfilled || j->probe)
         resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
-      cpu += j->cpu;
+      cpu += cpu_demand(j);
       n++;
       priority(j);
     }
@@ -733,10 +748,15 @@ static void schedule(Meter m) {
     /* A matching run may have finished while this worker was waiting. */
     if (j->held && j->predictionRevision != learnedRuns)
       predict(j);
+    // FIFO waiting behind another ticket must not spend the advisory window.
+    if (!blocked && m.level < 1 && j->advice && !j->adviceSince)
+      j->adviceSince = now;
     double extra = reserve(j) - (j->held ? j->mem : 0);
-    if (j->learned)
-      j->advice = 0;
-    double demand = fmax(j->cpu, j->advice == 'c' ? fmax(1, j->estimateCPU) : j->estimateCPU);
+    double demand = cpu_demand(j);
+    Job local = *j;
+    local.advice = 0;
+    double addedMem = j->advice ? reserve(j) - reserve(&local) : 0;
+    double addedCPU = j->advice ? demand - cpu_demand(&local) : 0;
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? (nWaiting ? FIFO : PACE)
                           : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);
@@ -774,6 +794,16 @@ static void schedule(Meter m) {
       j->delay = READY;
       room = 0;
     }
+    // Compare just this decision on the same snapshot, without side effects.
+    // Exclude FIFO waits, an already closed gate and unchanged forecasts.
+    bool changed = addedMem > 0 || addedCPU > 0;
+    bool delayed = false;
+    if (!blocked && !j->pending && m.level < 1 && j->delay != READY &&
+        (changed || jevMem > 0 || jevCPU > 0)) {
+      enum Delay base = capacity(m, used - jevMem, extra - addedMem, cpu - jevCPU,
+                                 demand - addedCPU, n == 0 && !j->launch, &local);
+      delayed = pace_waiter(&local, m, base) == READY;
+    }
     bool small = small_waiter(j);
     if (j->launch) {
       if (!notify_launch(j))
@@ -792,7 +822,13 @@ static void schedule(Meter m) {
       /* A target which became unsafe to control must keep running. */
       j->guarded = true;
       j->priorityOnly = true;
+      j->advice = 0;
+      extra -= addedMem;
+      demand -= addedCPU;
+      addedMem = addedCPU = 0;
     }
+    record_jev(j, changed && (!blocked || fill) && (j->held || !j->guarded),
+               delayed && (j->held || j->launch));
     if (j->held || (j->launch && j->delay != READY)) {
       line[nWaiting++] = j;
       j->position = nWaiting;
@@ -828,6 +864,8 @@ static void schedule(Meter m) {
     n++;
     used += extra;
     cpu += demand;
+    jevMem += addedMem;
+    jevCPU += addedCPU;
     if (!j->launch)
       priority(j);
   }

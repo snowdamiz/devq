@@ -307,7 +307,7 @@ struct PopoverView: View {
   var body: some View {
     Group {
       if model.configuringJev {
-        JevSettings(controller: model.jev) { model.configuringJev = false }
+        JevSettings(controller: model.jev, snapshot: model.current) { model.configuringJev = false }
       } else if model.editing, let policy = model.policy {
         Tuning(model: model, policy: policy)
       } else {
