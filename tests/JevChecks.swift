@@ -51,7 +51,7 @@ struct JevChecks {
     precondition(cached.known == 2 && cached.protected == 2)
     let marker = data.appendingPathComponent("jev-context-v1")
     try fs.removeItem(at: marker)
-    let row = "3333333333333333\tnode\tparent\t00100\t1\tvite-node\tcheck.ts\t\t\tesbuild\tbash\t000"
+    let row = "3333333333333333\tnode\tparent\t00100\t1\targv1\tvite-node check.ts\t\t000000\tesbuild\tbash"
     try Data(row.utf8).write(to: inbox)
     let basic = await reopened.tick()
     precondition(basic.calls == 2 && basic.pending == 0)
@@ -111,69 +111,42 @@ struct JevChecks {
     precondition((try? JevAPI.request(state, key: "bad\nkey")) == nil)
     print("PASS basic Jev requests contain names and five booleans, bearer stays in header")
 
-    let viewer = "\(id)\tExample Viewer\tnode\t01111\t1"
-    let switches = "--headless --remote-debugging-pipe"
-    let headless = viewer + "\t\t\t\t\(switches)\t\t\t000"
-    let engine = JevState.parse(Substring(headless))!.1
-    let personal = JevState.parse(Substring(viewer))!.1
-    precondition(engine.context?.command == "Example Viewer " + switches)
-    precondition(engine.context?.options == ["--headless", "--remote-debugging-pipe"])
-    precondition(personal.context == nil && personal.fingerprint != engine.fingerprint)
-    for option in ["--headless", "--remote-debugging-pipe"] {
-      precondition(JevState.parse(Substring(headless.replacingOccurrences(of: switches, with: option))) != nil)
+    let generic = "\(id)\tExample Viewer\tnode\t01111\t1\targv1\t--novel-switch check.abc -x\t\t001000\thelper|worker\tancestor"
+    let state1 = JevState.parse(Substring(generic))!.1
+    precondition(state1.context?.command == "Example Viewer --novel-switch check.abc -x")
+    precondition(state1.context?.childExecutables == ["helper", "worker"])
+    precondition(state1.context?.largeFootprint == true)
+    let service = "\(id)\tshared-name\tlaunchd\t00000\t0\targv1\t\t\t100110\t\t"
+    let app = "\(id)\tChrome\tnode\t01001\t1\targv1\t--headless --remote-debugging-pipe\t\t000000\t\t"
+    let module = "\(id)\tnode\tnode\t10110\t1\targv1\tworker.js\trunner\t010000\tbrowser\tdevqd"
+    let terminal = "\(id)\tuntested\tbash\t10110\t1\targv1\tbuild unknown.new --run\t\t010000\tchild\tzsh"
+    precondition(JevState.parse(Substring(service))?.1.context?.runningOverMinute == true)
+    precondition(JevState.parse(Substring(module))?.1.context?.packageName == "runner")
+    precondition(JevState.parse(Substring(terminal))?.1.context?.cpuBusy == true)
+    for row in [generic, service, app, module, terminal] {
+      let rich = JevState.parse(Substring(row))!.1
+      let request = try JevAPI.request(rich, key: "fixture-value")
+      let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+      let context = (payload["state"] as! [String: Any])["context"] as! [String: Any]
+      precondition(context["command"] as? String == rich.context?.command)
+      precondition((payload["questions"] as! NSDictionary).isEqual(questions as NSDictionary))
+      precondition(!String(decoding: request.httpBody!, as: UTF8.self).contains(id))
     }
-    for invalid in ["--type", "--private", "--headless=new", "--headless --token", "--remote-debugging-port"] {
-      precondition(JevState.parse(Substring(headless.replacingOccurrences(of: switches, with: invalid))) == nil)
+    print("PASS one question for all commands, services, bundles, terminals and packages")
+    for (a, b) in [("check.abc", "next.xyz"), ("001000", "101000"), ("helper", "other"), ("-x", "--new")] {
+      let variant = JevState.parse(Substring(generic.replacingOccurrences(of: a, with: b)))!.1
+      precondition(variant.fingerprint != state1.fingerprint)
     }
-    precondition(JevState.parse(Substring(headless.replacingOccurrences(of: "01111", with: "00111"))) == nil)
-    print("PASS app launch options disambiguate the same executable without accepting arbitrary flags or values")
-
-    let basicHelper = "\(id)\tshared-name\tunknown\t00000\t0"
-    let persistent = basicHelper + String(repeating: "\t", count: 7) + "100"
-    let service = JevState.parse(Substring(persistent))!.1
-    let ordinary = JevState.parse(Substring(basicHelper))!.1
-    precondition(service.context?.interactiveOrPersistent == true && service.context?.command == "shared-name")
-    precondition(ordinary.context == nil && ordinary.fingerprint != service.fingerprint)
-    let request = try JevAPI.request(service, key: "fixture-value")
-    let serviceJSON = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-    let fields = (serviceJSON["state"] as! [String: Any])["context"] as! [String: Any]
-    precondition(Set(fields.keys) == ["command", "interactiveOrPersistent"])
-    for bad in [String(persistent.dropLast(3)) + "000", String(persistent.dropLast(3)) + "101",
-                persistent.replacingOccurrences(of: "\t00000\t", with: "\t10000\t"),
-                persistent.replacingOccurrences(of: "\tunknown\t", with: "\tparent\t"),
-                persistent.replacingOccurrences(of: "\t\t100", with: "\tchild\t100")] {
-      precondition(JevState.parse(Substring(bad)) == nil)
+    for invalid in ["--flag=value", "--run /path", "a\tb", "a:b", "run\nnow", "a  b", String(repeating: "a", count: 128)] {
+      precondition(JevState.parse(Substring(generic.replacingOccurrences(of: "check.abc", with: invalid))) == nil)
     }
-    print("PASS persistent helper evidence uses existing fields and rejects malformed empty command rows")
-
-    let detailed = "\(id)\tnode\tbash\t10110\t1\tvite-node\tcheck.ts\t\t--run\tesbuild\tzsh\t010"
-    let context = JevState.parse(Substring(detailed))!.1
-    let rich = try JevAPI.request(context, key: "fixture-value")
-    let payload = try JSONSerialization.jsonObject(with: rich.httpBody!) as! [String: Any]
-    let data = (payload["state"] as! [String: Any])["context"] as! [String: Any]
-    precondition(data["command"] as? String == "vite-node check.ts --run" &&
-      data["childExecutable"] as? String == "esbuild" && data["cpuBusy"] as? Bool == true &&
-      data["scriptExtension"] as? String == "ts" && data["ancestor"] as? String == "zsh")
-    for (a, b) in [("check.ts", "next.ts"), ("010", "110"), ("esbuild", "child")] {
-      let variant = JevState.parse(Substring(detailed.replacingOccurrences(of: a, with: b)))!.1
-      precondition(variant.fingerprint != context.fingerprint)
+    for bad in ["argv2", "argv", ""] {
+      precondition(JevState.parse(Substring(generic.replacingOccurrences(of: "argv1", with: bad))) == nil)
     }
-    for s in ["--run=value", "--run /path", "run", "--x:y"] {
-      precondition(JevState.parse(Substring(detailed.replacingOccurrences(of: "--run", with: s))) == nil)
-    }
-    precondition(JevState.parse(Substring(detailed.replacingOccurrences(of: "check.ts", with: "../check.ts"))) == nil)
-    print("PASS validated context reaches the request and separates worker, watch and helper decisions")
-
-    let module = "\(id)\tnode\tnode\t10110\t1\t\tworker.js\t\t\tbrowser\tdevqd\t010\trunner"
-    let package = JevState.parse(Substring(module))!.1
-    precondition(package.context?.command == "runner worker.js")
-    precondition(JevState.parse(Substring(module + "/path")) == nil)
-    let moduleRequest = try JevAPI.request(package, key: "fixture-value")
-    let moduleBody = String(decoding: moduleRequest.httpBody!, as: UTF8.self)
-    precondition(moduleBody.contains("packageName") && moduleBody.contains("package workers"))
-    let test = "\(id)\tnode\tdevqd\t10110\t1\t\t\ttest\t--reporter\t\tzsh\t000\trunner"
-    precondition(JevState.parse(Substring(test))?.1.context?.command == "runner test --reporter")
-    print("PASS package subcommands and owned modules reach the package question without store paths")
+    precondition(JevState.parse(Substring(generic.replacingOccurrences(of: "helper", with: "/private/helper"))) == nil)
+    precondition(JevState.parse(Substring(module.replacingOccurrences(of: "runner", with: "path/runner"))) == nil)
+    precondition(JevState.parse(Substring(service.replacingOccurrences(of: "100110", with: "10011x"))) == nil)
+    print("PASS changed evidence invalidates fingerprints and malformed argument records fail closed")
 
     let raw = """
       {"model":"jev-1.16.0","usage":{"input_tokens":190,"output_tokens":8},

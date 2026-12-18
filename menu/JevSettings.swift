@@ -177,7 +177,7 @@ struct JevSettings: View {
   private var setup: some View {
     VStack(alignment: .leading, spacing: 12) {
       heading("Classify all processes", "square.stack.3d.up")
-      Text("TypeSafe receives process, launcher, script and task names, option names, ancestry, helper and activity signals.")
+      Text("TypeSafe receives process names, command words, file names, flags, relatives and activity for every visible process on your account.")
         .font(Scale.callout).foregroundStyle(.secondary)
       Hairline()
       HStack {
@@ -217,7 +217,7 @@ struct JevSettings: View {
         Hairline()
         HStack {
           Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
-            .help("TypeSafe can see process and script names, task and option names, relatives and activity flags. Full paths and environment values stay local.")
+            .help("TypeSafe can see command words, including file names and some argument values, plus process names, relatives and activity flags. Full paths and the environment stay local.")
             .font(Scale.callout).foregroundStyle(Theme.accent)
           Spacer()
           if status.enabled {

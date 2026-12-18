@@ -820,65 +820,39 @@ static void test_roles(void) {
 }
 
 static void test_jev_context(void) {
-  char *entry[] = {"node", "/repo/node_modules/.bin/vite-node", ".audit/check.ts",
-                   "--config=private", "--token", "private.ts", "--watch"};
+  const char *args[] = {"--brand-new", "verify", "pipeline", "/repo/a/source.unlisted",
+                        "-q", "--custom=value", "--", "more", "--watch"};
   LaunchFacts facts = {0};
-  launch_facts(&facts, entry[0], COUNT(entry), entry);
-  assert(EQ(facts.launcher, "vite-node") && EQ(facts.script, "check.ts") && facts.persistent);
-  assert(EQ(facts.options, "--config --watch"));
-  char *invalid[] = {"tool", "--arg=/repo/node_modules/.bin/other", "/home/test.py"};
+  for (size_t i = 0; i < COUNT(args); i++) launch_word(&facts, args[i]);
+  assert(EQ(facts.words, "--brand-new verify pipeline source.unlisted -q --custom -- more --watch"));
+  JevSample sample = {.launch = facts, .activity = "000000"};
+  uint64_t key = jev_key(&sample, 9, 8, 7);
+  assert(key != jev_key(&sample, 9, 8, 6));
+  launch_word(&sample.launch, "extra");
+  assert(key != jev_key(&sample, 9, 8, 7));
+  sample.launch = facts;
+  strcpy(sample.child, "compiler|linker");
+  assert(key != jev_key(&sample, 9, 8, 7));
+  sample.child[0] = 0;
+  sample.activity[0] = '1';
+  assert(key != jev_key(&sample, 9, 8, 7));
+  puts("PASS extension-independent command order, child and activity signals change the Jev key");
+
+  const char *hidden[] = {"--token", "private.txt", "--password=value", "--auth=private",
+                          "NAME=private", "-lc", "hidden", "--eval", "private",
+                          "https://test/hidden", "a\tb", "01234", "sk-veryprivate",
+                          "--out=/private/hidden", "/repo/node_modules/@scope/runner/lib/worker.js"};
   facts = (LaunchFacts){0};
-  launch_facts(&facts, invalid[0], COUNT(invalid), invalid);
-  assert(!*facts.launcher && !*facts.script && !*facts.task);
-  char *runner[] = {"node", "node_modules/.bin/runner", "test", "--reporter=private"};
-  launch_facts(&facts, runner[0], COUNT(runner), runner);
-  assert(EQ(facts.task, "test") && EQ(facts.package, "runner") && EQ(facts.options, "--reporter"));
+  for (size_t i = 0; i < COUNT(hidden); i++) launch_word(&facts, hidden[i]);
+  assert(EQ(facts.words, "--out worker.js") && EQ(facts.package, "runner"));
+  puts("PASS credentials, code operands, inline values, URLs and path components are redacted");
   facts = (LaunchFacts){0};
-  char *worker[] = {"node", "/private/node_modules/.store/id/node_modules/@scope/runner/lib/worker.js"};
-  launch_facts(&facts, worker[0], COUNT(worker), worker);
-  assert(EQ(facts.package, "runner") && EQ(facts.script, "worker.js"));
-  facts = (LaunchFacts){0};
-  char *direct[] = {"alias", "check", "private.ts", "--token=private"};
-  launch_facts(&facts, "bun.native", COUNT(direct), direct);
-  assert(EQ(facts.task, "check") && !*facts.script && !*facts.options && !facts.persistent);
-  facts = (LaunchFacts){0};
-  launch_facts(&facts, "unrelated", COUNT(direct), direct);
-  assert(!*facts.task && !*facts.script);
-  char *watch[] = {"bun", "test", "--watch"};
-  launch_facts(&facts, "bun", COUNT(watch), watch);
-  assert(EQ(facts.task, "test") && facts.persistent && EQ(facts.options, "--watch"));
-  facts = (LaunchFacts){0};
-  char *unknown[] = {"deno", "custom-action", "private"};
-  launch_facts(&facts, "deno", COUNT(unknown), unknown);
-  assert(EQ(facts.task, "custom-action") && !*facts.script);
-  puts("PASS runtime subcommands reach Jev without file operands, unrelated positional values or local roles");
-  facts = (LaunchFacts){0};
-  char *module[] = {"python", "-m", "pytest", "-k", "private"};
-  launch_facts(&facts, module[0], COUNT(module), module);
-  assert(EQ(facts.task, "pytest") && !*facts.script);
-  JevSample sample = {.launch = facts, .activity = "000"};
-  uint64_t key = jev_key(&sample, 1, 2, 3);
-  strlcpy(sample.child, "helper", sizeof(sample.child));
-  assert(key != jev_key(&sample, 1, 2, 3));
-  puts("PASS structured entry points separate helpers and discard paths and option values");
-  JevSample service = {.executable = "shared-name", .parent = "unknown", .flags = "00000"};
-  uint64_t basic = jev_key(&service, 1, 2, 0);
-  assert(!service_activity(&service, "/usr/libexec/shared-name", 1, 60, false));
-  assert(!service_activity(&service, "/usr/libexec/shared-name", 1, 59, true));
-  assert(!service_activity(&service, "/usr/libexec/shared-name", 42, 120, true));
-  assert(!service_activity(&service, "/usr/libexec-test/shared-name", 1, 120, true));
-  assert(!service_activity(&service, "/opt/bin/shared-name", 1, 120, true));
-  service.flags[0] = '1';
-  assert(!service_activity(&service, "/usr/libexec/shared-name", 1, 120, true));
-  service.flags[0] = '0';
-  service.flags[1] = '1';
-  assert(!service_activity(&service, "/usr/libexec/App.app/shared-name", 1, 120, true));
-  service.flags[1] = '0';
-  assert(jev_key(&service, 1, 2, 0) == basic);
-  assert(service_activity(&service, "/usr/libexec/shared-name", 1, 60, true));
-  assert(EQ(service.activity, "100") && !*service.launch.task && !*service.launch.script);
-  assert(jev_key(&service, 1, 2, 0) != basic);
-  puts("PASS persistent system helper has distinct Jev evidence without naming a tool or setting a role");
+  for (unsigned i = 0; i < 65; i++) launch_word(&facts, "--fresh");
+  launch_word(&facts, "--new-automation-protocol");
+  assert(!facts.incomplete && HAS(facts.words, "--new-automation-protocol"));
+  for (unsigned i = 0; i < 500; i++) launch_word(&facts, "--fresh");
+  assert(facts.incomplete && strlen(facts.words) < sizeof(facts.words));
+  puts("PASS flag-only launches scan past the local argument limit and bound the payload");
   Job j = {.pid = 2, .birth = 3, .image = 4, .ppid = 5, .wasParent = true, .guarded = true};
   jevApply = true;
   jevIds[2] = (JevIdentity){.key = 10, .seen = now, .birth = 3, .image = 4, .parent = 5};

@@ -5,13 +5,14 @@ typedef struct {
   double last, first;
   char executable[256], parent[256], flags[6];
   LaunchFacts launch;
-  char ancestor[256], child[256], activity[4];
+  char ancestor[256], child[512], activity[7];
 } JevSample;
 typedef struct {
   uint64_t key, birth, image;
   pid_t parent, helper;
   char comm[MAXCOMLEN + 1];
-  double seen;
+  double seen, measured, cpuTime;
+  bool busy, large;
 } JevIdentity;
 static JevIdentity jevIds[COUNT(pidmap)];
 typedef struct {
@@ -81,7 +82,13 @@ static bool role_allows(enum Scope launch, JevRole role) {
 }
 static void jev_refresh(Meter m) {
   jevEnabled = !access("jev-enabled-v4", F_OK);
-  jevContext = jevEnabled && !access("jev-context-v1", F_OK);
+  bool expanded = jevEnabled && !access("jev-context-v1", F_OK);
+  if (jevEnabled && expanded != jevContext) {
+    sampleCount = 0;
+    jevLastScan = 0;
+    memset(jevIds, 0, sizeof(jevIds));
+  }
+  jevContext = expanded;
   jevApply = jevEnabled && !m.manual && !access("jev-apply-v4", F_OK);
   jevPublishing = jevEnabled && (!jevLastScan || now - jevLastScan >= 1);
   if (!jevEnabled) {
@@ -105,24 +112,27 @@ static void jev_refresh(Meter m) {
 
 static void basename_only(char out[256], const char *path) {
   const char *name = base(path);
-  if (!*name || strlen(name) >= 256 || strpbrk(name, "\\:\n\t\r\033")) name = "unknown";
+  if (!*name || strlen(name) >= 256 || strpbrk(name, "|\\:\n\t\r\033")) name = "unknown";
   strlcpy(out, name, 256);
 }
 
 static uint64_t jev_key(const JevSample *sample, uint64_t image, uint64_t parent, uint64_t shape) {
-  uint64_t atoms[] = {4, image, parent, shape, tag(sample->flags, 5)};
-  if (!sample->activity[0]) return tag(atoms, sizeof(atoms));
-  uint64_t extended[] = {2, tag(atoms, sizeof(atoms)), tag(&sample->launch, sizeof(sample->launch)),
-                         tag(sample->ancestor, strlen(sample->ancestor)),
-                         tag(sample->child, strlen(sample->child)), tag(sample->activity, 3)};
-  return tag(extended, sizeof(extended));
+  uint64_t atoms[] = {5, image, parent, shape, tag(sample->flags, 5),
+                      tag(sample->executable, strlen(sample->executable)),
+                      tag(sample->parent, strlen(sample->parent)),
+                      tag(sample->ancestor, strlen(sample->ancestor)),
+                      tag(sample->child, strlen(sample->child)),
+                      tag(sample->activity, strlen(sample->activity)),
+                      tag(sample->launch.words, strlen(sample->launch.words)),
+                      tag(sample->launch.package, strlen(sample->launch.package))};
+  return tag(atoms, sizeof(atoms));
 }
 
 // Group identical launches locally. No PID, full path or digest is
 // part of a provider request. Keep short-lived observations across polls.
-static bool remember(JevSample s) {
+static bool remember(JevSample *s) {
   for (int i = 0; i < sampleCount; i++) {
-    if (samples[i].key == s.key) {
+    if (samples[i].key == s->key) {
       samples[i].last = now;
       return true;
     }
@@ -135,29 +145,62 @@ static bool remember(JevSample s) {
     if (samples[oldest].last == now) return false;
     samples[oldest] = samples[--sampleCount];
   }
-  s.first = s.last = now;
-  samples[sampleCount++] = s;
+  s->first = s->last = now;
+  samples[sampleCount++] = *s;
   return true;
 }
-// A long-lived launchd helper can share its basename with a compiler.
-// Carry only the existing persistence bit. No arguments, location, age or
-// local classification cross the inbox boundary.
-static bool service_activity(JevSample *s, const char *path, pid_t parent, double age, bool context) {
-  if (!context || parent != 1 || age < 60 || s->flags[0] != '0' || s->flags[1] != '0' ||
-      strncmp(path, "/usr/libexec/", sizeof("/usr/libexec/") - 1))
-    return false;
-  strlcpy(s->activity, "100", sizeof(s->activity));
-  return true;
+// Observe independently of the queue's job table, including apps and
+// services. Keep activity stable when a worker sleeps or is paused.
+static void jev_activity(JevIdentity *id, pid_t pid, uint64_t birth, uint64_t image, pid_t pp) {
+  if (id->birth != birth || id->image != image || id->parent != pp) {
+    id->measured = 0;
+    id->busy = id->large = false;
+  }
+  struct rusage_info_v2 r;
+  if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r)) return;
+  double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
+  if (id->measured && now > id->measured)
+    id->busy |= seconds - id->cpuTime >= .5 * (now - id->measured);
+  id->large |= r.ri_phys_footprint / MIB >= ramMiB / 64;
+  id->measured = now;
+  id->cpuTime = seconds;
+}
+
+// A stable, bounded set of child names. Only a single verified child
+// can be used for local family accounting, regardless of this list.
+static void jev_children(JevSample *sample, pid_t first, const pid_t *next) {
+  char names[6][256], path[PROC_PIDPATHINFO_MAXSIZE];
+  int n = 0;
+  for (pid_t child = first; child > 1 && n < (int)COUNT(names); child = next[child]) {
+    struct kinfo_proc *p = lookup(child);
+    basename_only(names[n], proc_pidpath(child, path, sizeof(path)) > 0 ? path :
+                            p ? p->kp_proc.p_comm : "");
+    int i = 0;
+    while (i < n && !EQ(names[n], names[i])) i++;
+    if (i == n) n++;
+  }
+  for (int i = 0; i < n; i++) {
+    int k = i;
+    for (int j = i + 1; j < n; j++)
+      if (strcmp(names[j], names[k]) < 0) k = j;
+    if (strlen(sample->child) + !!i + strlen(names[k]) >= sizeof(sample->child)) break;
+    if (i) strlcat(sample->child, "|", sizeof(sample->child));
+    strlcat(sample->child, names[k], sizeof(sample->child));
+    if (i != k) strlcpy(names[k], names[i], sizeof(names[k]));
+  }
 }
 
 static void jev_scan(void) {
   if (!jevEnabled) return;
-  static pid_t children[COUNT(pidmap)];
+  static pid_t children[COUNT(pidmap)], next[COUNT(pidmap)];
   memset(children, 0, sizeof(children));
   for (unsigned i = 0; i < count; i++) {
     unsigned pp = procs[i].kp_eproc.e_ppid;
-    if (pp < COUNT(children) && procs[i].kp_proc.p_stat != SZOMB)
-      children[pp] = children[pp] ? -1 : procs[i].kp_proc.p_pid;
+    unsigned child = procs[i].kp_proc.p_pid;
+    if (pp < COUNT(children) && child < COUNT(next) && procs[i].kp_proc.p_stat != SZOMB) {
+      next[child] = children[pp];
+      children[pp] = child;
+    }
   }
   jevScanned = jevAnswered = jevWorkers = jevBrowsers = jevUncertain = jevOverflow = 0;
   time_t wall = time(NULL);
@@ -177,59 +220,50 @@ static void jev_scan(void) {
       char path[PROC_PIDPATHINFO_MAXSIZE] = "", parent[PROC_PIDPATHINFO_MAXSIZE] = "";
       bool havePath = proc_pidpath(pid, path, sizeof(path)) > 0;
       if (!havePath) path[0] = 0;
-      if (pp <= 1 || !lookup(pp) || proc_pidpath(pp, parent, sizeof(parent)) <= 0) parent[0] = 0;
+      if (pp < 1 || (pp != 1 && !lookup(pp)) || proc_pidpath(pp, parent, sizeof(parent)) <= 0) parent[0] = 0;
       JevSample sample = {0};
-      basename_only(sample.executable, path);
-      basename_only(sample.parent, parent);
+      basename_only(sample.executable, havePath ? path : p->kp_proc.p_comm);
+      basename_only(sample.parent, !*parent && lookup(pp) ? lookup(pp)->kp_proc.p_comm : parent);
       bool bundle = HAS(path, ".app/");
       sample.flags[0] = (p->kp_proc.p_flag & P_CONTROLT) ? '1' : '0';
       sample.flags[1] = bundle ? '1' : '0';
       sample.flags[2] = (unsigned)pid < COUNT(children) && children[pid] ? '1' : '0';
       sample.flags[3] = socket_state(pid, false) ? '1' : '0';
       sample.flags[4] = (p->kp_eproc.e_flag & EPROC_SLEADER) ? '1' : '0';
-      // Keep different CLI tasks isolated even if the public names agree.
-      // Opaque processes are still included with the available metadata.
-      uint64_t shape = 0;
-      bool cli = !bundle || (jevContext && HAS(path, ".app/Contents/Resources/"));
-      if (havePath && cli && !system_path(path) && (jevContext || !protected_name(base(path)))) {
-        Job local = {.pid = pid};
-        bool complete = read_arguments(&local, path, false, &shape, jevContext ? &sample.launch : NULL);
-        shape = complete && !bundle && !protected_name(base(path)) ? local_key(pid, shape) : 0;
-      } else if (jevContext && pp > 1 && sample.flags[0] == '0' && !system_path(path) &&
-                 HAS(path, ".app/Contents/MacOS/") && !HAS(path, ".app/Contents/Frameworks/")) {
-        // App bundles skip the CLI parser. Give Jev the launch switches so
-        // an automated instance cannot reuse the ordinary app's decision.
-        Job local = {.pid = pid};
-        if (read_arguments(&local, path, true, NULL, &sample.launch))
-          strlcpy(sample.activity, "000", sizeof(sample.activity));
-      }
+      uint64_t image = havePath ? tag(path, strlen(path)) : 0;
       id->helper = 0;
+      Job local = {.pid = pid};
       LaunchFacts *facts = &sample.launch;
-      if (facts->launcher[0] || facts->script[0] || facts->task[0]) {
-        char related[PROC_PIDPATHINFO_MAXSIZE];
+      bool complete = read_arguments(&local, path, false, facts);
+      uint64_t digest = tag(facts->words, strlen(facts->words));
+      uint64_t shape = local_key(pid, digest);
+      if (!shape) shape = digest;
+      if (jevContext) {
         struct kinfo_proc *father = lookup(pp);
         pid_t gp = father ? father->kp_eproc.e_ppid : 0;
-        if (gp > 1 && lookup(gp) && proc_pidpath(gp, related, sizeof(related)) > 0)
-          basename_only(sample.ancestor, related);
+        char related[PROC_PIDPATHINFO_MAXSIZE];
+        if (gp > 1 && lookup(gp))
+          basename_only(sample.ancestor, proc_pidpath(gp, related, sizeof(related)) > 0 ?
+                        related : lookup(gp)->kp_proc.p_comm);
         pid_t child = (unsigned)pid < COUNT(children) ? children[pid] : 0;
-        if (child > 1 && proc_pidpath(child, related, sizeof(related)) > 0) {
-          basename_only(sample.child, related);
-          id->helper = child;
+        if (child > 1) {
+          jev_children(&sample, child, next);
+          if (!next[child] && proc_pidpath(child, related, sizeof(related)) > 0) id->helper = child;
         }
-        // Peak activity is stable for the life of a parent. Do not change
-        // the admission key of a leaf as it ramps up or gets held.
-        Job *prior = child ? find(jobs, nj, pid) : NULL;
-        if (prior && (prior->birth != birth || prior->ppid != pp ||
-                      prior->image != tag(path, strlen(path)))) prior = NULL;
-        sample.activity[0] = facts->persistent ? '1' : '0';
-        sample.activity[1] = prior && prior->peakCPU >= .5 ? '1' : '0';
-        sample.activity[2] = prior && prior->peakMem >= ramMiB / 64 ? '1' : '0';
-      } else if (start.tv_sec > 0) {
-        service_activity(&sample, path, pp, difftime(wall, start.tv_sec), jevContext);
+        jev_activity(id, pid, birth, image, pp);
+        sample.activity[0] = start.tv_sec > 0 && difftime(wall, start.tv_sec) >= 60 ? '1' : '0';
+        sample.activity[1] = id->busy ? '1' : '0';
+        sample.activity[2] = id->large ? '1' : '0';
+        sample.activity[3] = pp == 1 ? '1' : '0';
+        sample.activity[4] = !strncmp(path, "/System/", 8) || !strncmp(path, "/usr/", 5) ? '1' : '0';
+        sample.activity[5] = !complete || facts->incomplete ? '1' : '0';
+      } else {
+        // Older connections consented only to names and structural bits.
+        memset(facts, 0, sizeof(*facts));
       }
-      id->image = havePath ? tag(path, strlen(path)) : 0;
-      sample.key = jev_key(&sample, id->image, tag(parent, strlen(parent)), shape);
-      id->key = remember(sample) ? sample.key : 0;
+      id->image = image;
+      sample.key = jev_key(&sample, image, tag(parent, strlen(parent)), shape);
+      id->key = remember(&sample) ? sample.key : 0;
       id->birth = birth;
       id->parent = pp;
       strlcpy(id->comm, p->kp_proc.p_comm, sizeof(id->comm));
@@ -256,9 +290,8 @@ static void jev_publish(void) {
     fprintf(f, "%016llx\t%s\t%s\t%s\t%d", s->key, s->executable, s->parent,
             s->flags, s->first > booted + .1 && now - s->first < 4 && s->last == now);
     if (s->activity[0])
-      fprintf(f, "\t%s\t%s\t%s\t%s\t%s\t%s\t%s", s->launch.launcher, s->launch.script,
-              s->launch.task, s->launch.options, s->child, s->ancestor, s->activity);
-    if (s->launch.package[0]) fprintf(f, "\t%s", s->launch.package);
+      fprintf(f, "\targv1\t%s\t%s\t%s\t%s\t%s", s->launch.words, s->launch.package,
+              s->activity, s->child, s->ancestor);
     fputc('\n', f);
   }
   bool ok = !ferror(f);

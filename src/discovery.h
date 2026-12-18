@@ -271,13 +271,11 @@ static bool test_command(const char *exe, int ac, char **av) {
       return false;
   return true;
 }
-// This reads launch metadata locally. The only output used by the Jev
-// cache is a keyed digest. Arguments are never put into the inbox.
-// Command structure for Jev. This parser never assigns a role. Only take
-// names from entry-point positions, never from arbitrary option values.
+// One ordered argument stream for every image. No executable, extension,
+// subcommand or queue eligibility test selects which arguments to inspect.
 typedef struct {
-  char launcher[64], script[96], task[64], options[128], package[64];
-  bool persistent;
+  char words[3072], package[64];
+  bool skipValue, incomplete;
 } LaunchFacts;
 static bool simple_name(const char *s, size_t capacity) {
   return isalpha((unsigned char)*s) && strlen(s) < capacity &&
@@ -302,58 +300,42 @@ static void module_owner(LaunchFacts *f, const char *path) {
     if (simple_name(name, sizeof(name))) strlcpy(f->package, name, sizeof(f->package));
   }
 }
-static void launch_facts(LaunchFacts *f, const char *exe, int ac, char **av) {
-  if (ac < 2) return;
-  int i = 1;
-  const char *bin = "node_modules/.bin/";
-  const char *at = strstr(av[i], bin);
-  if (at && (at == av[i] || at[-1] == '/') && !strpbrk(av[i], "=:") && av[i][0] != '-' &&
-      simple_name(at + strlen(bin), sizeof(f->launcher))) {
-    strlcpy(f->launcher, base(av[i]), sizeof(f->launcher));
-    i++;
+// These are redactions, never indications of a process role. Drop inline
+// values, opaque strings, URLs, assignments, shell code and secret operands.
+static bool private_operand(const char *flag) {
+  const char *sensitive[] = {"password", "passwd", "secret", "token", "credential",
+                             "auth", "cookie", "header", "key", "bearer", "session-id"};
+  for (size_t i = 0; i < COUNT(sensitive); i++)
+    if (strcasestr(flag, sensitive[i])) return true;
+  return IS(flag, "-e", "-c", "-H", "-u", "-p", "--eval", "--command", "--data",
+            "--data-raw", "--data-binary", "--user", "--env", "--exec") ||
+         (flag[0] == '-' && flag[1] != '-' && strlen(flag) <= 5 && flag[strlen(flag) - 1] == 'c');
+}
+static void launch_word(LaunchFacts *f, const char *arg) {
+  if (f->skipValue) { f->skipValue = false; return; }
+  bool flag = arg[0] == '-';
+  if (!flag && strpbrk(arg, "=:\\\t\r\n\"'|;&$(){}<>")) return;
+  const char *name = flag ? arg : base(arg);
+  size_t n = strcspn(name, "=");
+  if (!n || n >= 128 || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-") < n)
+    return;
+  char word[128];
+  memcpy(word, name, n);
+  word[n] = 0;
+  if (flag && private_operand(word)) {
+    f->skipValue = !name[n];
+    return;
   }
-  // Skip known option layouts, keeping the name but never the config path.
-  while (i < ac) {
-    if (task_switch(av[i]) || !strncmp(av[i], "--config=", 9)) i++;
-    else if (EQ(av[i], "--config") && i + 1 < ac) i += 2;
-    else break;
-  }
-  bool verb = i < ac && IS(av[i], "run", "exec", "-m");
-  if (verb) i++;
-  if (i < ac && av[i][0] != '-' && !strpbrk(av[i], "=:")) {
-    const char *name = base(av[i]), *dot = strrchr(name, '.');
-    if (dot && simple_name(name, sizeof(f->script)) &&
-        IS(dot, ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".cjs", ".mjs", ".py", ".rb",
-           ".php", ".lua", ".sh", ".bash", ".zsh", ".swift", ".pl", ".exs", ".jar", ".go", ".r", ".R"))
-      strlcpy(f->script, name, sizeof(f->script));
-    else if ((verb || ((f->launcher[0] || task_runtime(exe)) && !strchr(av[i], '.'))) &&
-             simple_name(av[i], sizeof(f->task)))
-      strlcpy(f->task, av[i], sizeof(f->task));
-    if (f->script[0] && !f->launcher[0]) module_owner(f, av[i]);
-  }
-  if (verb && f->launcher[0] && !f->script[0] && !f->task[0])
-    strlcpy(f->task, av[i - 1], sizeof(f->task));
-  if (!f->launcher[0] && !f->script[0] && !f->task[0]) return;
-  if (f->launcher[0] && f->task[0]) {
-    strlcpy(f->package, f->launcher, sizeof(f->package));
-    memset(f->launcher, 0, sizeof(f->launcher));
-  }
-  f->persistent = interactive_args(ac, av);
-  for (int k = 1; k < ac; k++) {
-    const char *arg = av[k];
-    if (IS(arg, "--", "--eval", "-e", "-c")) break;
-    if (strncmp(arg, "--", 2)) continue;
-    size_t n = strcspn(arg, "=");
-    if (n < 3 || n > 40 || n + strlen(f->options) + 2 > sizeof(f->options)) continue;
-    char flag[41];
-    memcpy(flag, arg, n);
-    flag[n] = 0;
-    if (!simple_name(flag + 2, sizeof(flag)) || strcasestr(flag, "token") ||
-        strcasestr(flag, "key") || strcasestr(flag, "password") || strcasestr(flag, "secret") ||
-        strcasestr(flag, "auth")) continue;
-    if (f->options[0]) strlcat(f->options, " ", sizeof(f->options));
-    strlcat(f->options, flag, sizeof(f->options));
-  }
+  if (!flag && (!isalpha((unsigned char)*word) && !isdigit((unsigned char)*word) && *word != '_')) return;
+  if (!flag && (strspn(word, "0123456789.-") == n || (n >= 24 && !strchr(word, '.')) ||
+                !strncmp(word, "sk-", 3) || !strncmp(word, "ghp_", 4) ||
+                !strncmp(word, "eyJ", 3))) return;
+  if (flag && word[1] != '-' && n > 8 && strspn(word + 1, "abcdefghijklmnopqrstuvwxyz-") != n - 1) return;
+  size_t used = strlen(f->words);
+  if (used + !!used + n >= sizeof(f->words)) { f->incomplete = true; return; }
+  if (!flag && !f->package[0]) module_owner(f, arg);
+  if (used) f->words[used++] = ' ';
+  memcpy(f->words + used, word, n + 1);
 }
 // A parent awaiting service heartbeats can time out if its IPC peer is
 // stopped. Standard streams alone are common on independent batch jobs.
@@ -376,7 +358,7 @@ static bool heartbeat_ipc(pid_t pid, int ac, char **av) {
   }
   return input && output;
 }
-static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *digest, LaunchFacts *facts) {
+static bool read_arguments(Job *j, const char *path, bool browser, LaunchFacts *facts) {
   static char buf[1048576];
   char *av[48];
   int n = 0, ac = 0;
@@ -395,6 +377,7 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q)
       break;
+    if (facts && (ac || !EQ(base(p), base(path)))) launch_word(facts, p);
     if (browser && ac > 0) {
       if (EQ(p, "--")) operands = true;
       if (!operands) {
@@ -409,28 +392,14 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
     ac++;
     p = q + 1;
   }
-  if (browser) {
+  if (facts || browser) {
     memset_s(buf, sizeof(buf), 0, len);
-    if (!ac || helper || (!headless && !pipeMode)) return false;
-    if (facts) {
-      // A browser can exceed the 48-argument task limit. Only these two
-      // switch names survive the full scan, never values or other arguments.
-      if (ac != n) return false;
-      const char *options = !headless ? "--remote-debugging-pipe" :
-                            pipeMode ? "--headless --remote-debugging-pipe" : "--headless";
-      strlcpy(facts->options, options, sizeof(facts->options));
-    }
-    return true;
+    if (facts) return ac > 0 && ac == n;
+    return ac > 0 && !helper && (headless || pipeMode);
   }
   bool complete = ac == n && ac <= (int)COUNT(av);
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
-  if (digest) {
-    if (facts && complete) launch_facts(facts, base(path), ac, av);
-    if (complete && ac > 0) *digest = signature(base(path), ac, av);
-    memset_s(buf, sizeof(buf), 0, len);
-    return complete && ac > 0;
-  }
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
   if (j->terminalParent && (!complete || ac < 2)) j->terminalObserve = true;
   j->attachedIPC = heartbeat_ipc(j->pid, ac, av);
@@ -451,7 +420,7 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
   return ok;
 }
 static bool identify(Job *j, const char *path, bool browser) {
-  return read_arguments(j, path, browser, NULL, NULL);
+  return read_arguments(j, path, browser, NULL);
 }
 static bool socket_state(pid_t pid, bool ifUnknown) {
   struct proc_fdinfo fd[256];

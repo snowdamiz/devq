@@ -80,20 +80,37 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-automation-") as tmp:
                       "--remote-debugging-pipe", "--headless", "--auth=private-value")]:
             processes.append(sp.Popen([app, "idle", *args], cwd=state, start_new_session=True, stdout=sp.PIPE))
         daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
-        wait(lambda: len(app_rows()) == 1 and "Jev scanned 8 " in status())
-        assert len(app_rows()[0]) == 5
-        basic_key = app_rows()[0][0]
+        wait(lambda: len(app_rows()) == 8 and "Jev scanned 8 " in status())
+        assert all(len(r) == 5 for r in app_rows())
+        basic_keys = {r[0] for r in app_rows()}
         (state / "jev-context-v1").touch()
-        wait(lambda: len(app_rows()) == 4)
+        wait(lambda: len(app_rows()) == 8 and all(len(r) == 11 for r in app_rows()))
         rows = app_rows()
-        assert len({r[0] for r in rows}) == 4 and any(len(r) == 5 and r[0] == basic_key for r in rows)
-        assert {tuple(r[5:]) for r in rows if len(r) > 5} == {
-            ("", "", "", flags, "", "", "000") for flags in
-            ("--headless", "--remote-debugging-pipe", "--headless --remote-debugging-pipe")}
-        assert not any(word in inbox.read_text() for word in ("private", "--auth", "ignored", str(state)))
+        assert not basic_keys.intersection(r[0] for r in rows)
+        assert all(r[5] == "argv1" for r in rows)
+        assert {r[6] for r in rows} == {
+            "idle", "idle --remote-debugging-port", "idle -- --headless",
+            "idle --headless --type", "idle --remote-debugging-pipe -contentproc",
+            "idle --headless", "idle --remote-debugging-pipe",
+            "idle " + "--ignored " * 52 + "--user-data-dir --headless --remote-debugging-pipe --headless"}
+        assert not any(word in inbox.read_text() for word in ("private", "--auth", "9000", str(state)))
+        # Identical evidence must survive even for a locally protected name
+        # and an unfamiliar runtime in an app's Frameworks directory.
+        helpers = [state / "zsh", state / "new-runtime", app.parents[1] / "Frameworks/new-helper"]
+        for exe in helpers:
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root / "build/worker", exe)
+            processes.append(sp.Popen([exe, "idle", "--fresh", "run", "/example/a.taskx",
+                                       "--password", "hiddenword", "--check"],
+                                      cwd=state, start_new_session=True, stdout=sp.PIPE,
+                                      env={**os.environ, "TEST_CANARY": "hiddenword"}))
+        wait(lambda: {r[1] for line in lines() if len(r := line.split("\t")) == 11 and
+                      r[6] == "idle --fresh run a.taskx --check"} == {exe.name for exe in helpers})
+        assert "hiddenword" not in inbox.read_text() and "TEST_CANARY" not in inbox.read_text()
+        print("PASS unfamiliar runtimes, protected names and app helpers carry identical command evidence")
         (state / "jev-context-v1").unlink()
-        wait(lambda: len(app_rows()) == 1 and len(app_rows()[0]) == 5)
-        print("PASS bundled automation uses only switch names, separates personal launches and honors context consent")
+        wait(lambda: len(app_rows()) == 8 and all(len(r) == 5 for r in app_rows()))
+        print("PASS bundled tasks expose the same ordered evidence, including unknown and late switches")
     finally:
         if daemon and daemon.poll() is None:
             daemon.terminate()
@@ -270,7 +287,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         parents.append(p)
         return int(p.stdout.readline())
 
-    script = ("node_modules/.bin/vite-node", "--config", "private.mjs", "example.ts")
+    script = ("node_modules/.bin/vite-node", "--config", "example.mjs", "example.ts")
     daemon = None
     try:
         (state / "jev-context-v1").touch()
@@ -286,7 +303,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         excluded += [terminal("test", "--isolate", flag, exe="bun")
                      for flag in ("--watch", "--inspect", "--repl")]
         worker = terminal(*script)
-        test = terminal("test", "private.test.ts", exe="bun")
+        test = terminal("test", "example.test.ts", exe="bun")
         wait(lambda: all(f"{pid}  waiting" in status() for pid in (worker, test)))
         client = [root / "build/devqd-lab", "client", state]
         wrapper = terminal(*client[1:], "run", "--", state / "node", *script, "--only=suite", exe=client[0])
@@ -301,17 +318,15 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         wait(lambda: any(l.split("\t")[1:3] == ["node", "devqd-lab"] for l in lines()))
         assert "private" not in inbox.read_text()
         tasks = [l.split("\t") for l in lines() if l.split("\t")[1] == "bun"]
-        assert any(len(f) == 12 and f[7] == "test" and f[11][0] == "0" for f in tasks)
-        assert any(len(f) == 12 and f[7] == "test" and f[11][0] == "1" for f in tasks)
+        assert any(f[6] == "test example.test.ts" for f in tasks)
+        assert any(f[6] == "test --isolate --watch" for f in tasks)
         print("PASS test and watch commands have separate upstream context even in the same runtime")
-        assert any(len(f) == 13 and f[6] == "worker.js" and f[12] == "runner"
-                   for f in (l.split("\t") for l in lines()))
-        assert any(len(f) == 13 and f[7:9] == ["test", "--reporter"] and f[12] == "runner"
-                   for f in (l.split("\t") for l in lines()))
+        assert any(f[6:8] == ["worker.js", "runner"] for f in (l.split("\t") for l in lines()))
+        assert any(f[6] == "runner test --reporter" for f in (l.split("\t") for l in lines()))
         print("PASS package subcommand and worker owner survive upstream intake")
-        assert any(l.split("\t")[5:9] == ["vite-node", "example.ts", "", "--config"] for l in lines())
-        wait(lambda: any(l.split("\t")[5:10] == ["vite-node", "check.ts", "", "--fixture-helper", "esbuild"]
-                         for l in lines()))
+        assert any(l.split("\t")[6] == "vite-node --config example.mjs example.ts" for l in lines())
+        wait(lambda: any(f[6] == "vite-node check.ts --fixture-helper" and f[9] == "esbuild"
+                         for f in (l.split("\t") for l in lines())))
         wait(lambda: any(f"{family}  accounted" in row and "family" in row and "2 processes" in row
                          for row in status().splitlines()))
         assert "node_modules" not in inbox.read_text() and ".audit" not in inbox.read_text()
