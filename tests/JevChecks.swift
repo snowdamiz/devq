@@ -288,6 +288,26 @@ struct JevChecks {
     precondition(status.known == 10 && status.calls == 9 && backlog.requests.count == 9)
     print("PASS new live requests make progress, periodic FIFO drains old work and grouped entries survive restart")
 
+    let burstDir = dir.appendingPathComponent("burst")
+    try FileManager.default.createDirectory(at: burstDir, withIntermediateDirectories: false)
+    let serial = Fake()
+    let burst = serial.worker(burstDir)
+    _ = await burst.connect("fixture-value")
+    let work = (1...6).map { "\(String(format: "%016x", $0))\tworker\($0)\tparent\t00000\t\($0 == 6 ? 1 : 0)" }
+    try Data(work.joined(separator: "\n").utf8).write(to: burstDir.appendingPathComponent("jev-inbox-v4"))
+    let batch = await burst.poll()
+    precondition(batch.known == 3 && batch.pending == 3 && batch.calls == 4)
+    precondition(serial.requests.dropFirst().map(\.executable) == ["worker6", "worker1", "worker2"])
+    serial.failure = .busy
+    let blocked = await burst.poll()
+    let backingOff = await burst.poll()
+    precondition(blocked.calls == 5 && backingOff.calls == 5 && backingOff.pending == 3)
+    precondition(serial.requests.count == 5 && serial.requests.last?.executable == "worker3")
+    _ = await burst.disconnect()
+    let stopped = await burst.poll()
+    precondition(!stopped.enabled && serial.requests.count == 5)
+    print("PASS one poll handles a fresh launch and backlog serially, stopping at backoff or disconnect")
+
     var cached = JevBook()
     cached.refresh(t)
     let scores: [(JevKind, Double, String?)] = [

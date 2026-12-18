@@ -28,7 +28,7 @@ final class JevController: ObservableObject {
   private func poll() {
     let stamp = revision
     let request = Task { @MainActor in
-      let update = await worker.tick()
+      let update = await worker.poll()
       guard stamp == revision, !Task.isCancelled else { return }
       status = update
     }

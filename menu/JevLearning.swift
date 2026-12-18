@@ -291,6 +291,23 @@ actor JevLearning {
     return (recent, fresh)
   }
 
+  // The timer is for discovering work. Once there is a backlog, use the
+  // rest of this poll for up to two more serial decisions. Each tick reads
+  // the latest feed and rechecks permission, fairness and retry state.
+  func poll() async -> JevStatus {
+    let session = generation
+    var result = status
+    for _ in 0..<3 {
+      guard !Task.isCancelled, generation == session else { break }
+      let previous = order.count
+      let attempts = book.attempts
+      result = await tick()
+      guard !busy, retry == 0, result.pending > 0,
+            book.attempts != attempts || order.count < previous else { break }
+    }
+    return result
+  }
+
   func tick(now: Int = Int(Date().timeIntervalSince1970)) async -> JevStatus {
     guard let key, status.enabled, exists("enabled-v4") else { return status }
     book.refresh(now)
