@@ -62,27 +62,91 @@ static bool sponsor(const char *n) {
             "cursor-agent", "codex-cli", "aider", "amp", "goose", "grok", "devq-agent",
             "claude-code", "agent", "codex-app-server");
 }
-/* A shell foreground job can own a process group without owning the
-   terminal session. Require both, plus a direct headless agent parent. */
-static uint64_t agent_terminal(const struct proc_bsdinfo *b) {
-  struct proc_bsdinfo leader = *b, parent;
-  char path[PROC_PIDPATHINFO_MAXSIZE];
-  if (!(b->pbi_flags & PROC_FLAG_CONTROLT) || b->e_tpgid != b->pbi_pgid) return 0;
-  if (!(b->pbi_flags & PROC_FLAG_SLEADER)) {
-    // Only our own run wrapper can stand between the agent and its job.
-    char self[PROC_PIDPATHINFO_MAXSIZE];
-    if (b->pbi_ppid != b->pbi_pgid || !info(b->pbi_ppid, &leader) ||
-        !(leader.pbi_flags & PROC_FLAG_SLEADER) || !(leader.pbi_flags & PROC_FLAG_CONTROLT) ||
-        (leader.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
-        leader.e_tdev != b->e_tdev || leader.e_tpgid != b->e_tpgid ||
-        proc_pidpath(leader.pbi_pid, path, sizeof(path)) <= 0 ||
-        proc_pidpath(getpid(), self, sizeof(self)) <= 0 || !EQ(path, self)) return 0;
+/* Only explicit command shells can confer batch ownership. Recognize
+   hook scripts separately for accounting and npm's rewritten process
+   title only for its narrow noninteractive type-check invocation. */
+enum Launcher { UNKNOWN_PARENT, COMMAND_SHELL, HOOK_SHELL, NPM_CHECK };
+static enum Launcher terminal_launcher(pid_t pid) {
+  static char buf[1048576];
+  int mib[] = {CTL_KERN, KERN_PROCARGS2, pid}, ac = 0;
+  size_t len = sizeof(buf);
+  if (sysctl(mib, 3, buf, &len, NULL, 0) || len <= sizeof(ac)) return UNKNOWN_PARENT;
+  memcpy(&ac, buf, sizeof(ac));
+  char *p = buf + sizeof(ac), *end = buf + len;
+  while (p < end && *p) p++;
+  while (p < end && !*p) p++;
+  enum Launcher result = UNKNOWN_PARENT;
+  for (int i = 0; i < ac && i < 10 && p < end; i++) {
+    char *q = memchr(p, 0, (size_t)(end - p));
+    if (!q) break;
+    static const char npm[] = "npm exec tsc --noEmit";
+    if (!i && !strncmp(p, npm, sizeof(npm) - 1) &&
+        q == p + sizeof(npm) - 1 + strspn(p + sizeof(npm) - 1, " ")) {
+      result = NPM_CHECK;
+      break;
+    }
+    if (i == 1 && IS(base(p), "pre-push", "pre-commit") && strchr(p, '/')) {
+      result = HOOK_SHELL;
+      break;
+    }
+    if (i && IS(p, "-c", "-lc", "-fc", "-ec", "-euc", "-cl")) {
+      if (i + 1 < ac && q + 1 < end && q[1] && memchr(q + 1, 0, end - (q + 1)))
+        result = COMMAND_SHELL;
+      break;
+    }
+    if (i && !IS(p, "-f", "-l", "-e", "-u", "--noprofile", "--norc")) break;
+    p = q + 1;
   }
-  if (leader.pbi_pgid != leader.pbi_pid || !info(leader.pbi_ppid, &parent) ||
+  memset_s(buf, sizeof(buf), 0, len);
+  return result;
+}
+
+/* Follow only the foreground group of a dedicated agent session. Bind
+   every hop to its lifetime and recheck it before changing priority or
+   stopping a leaf. Generic runtime parents permit accounting only, since
+   they may own deadlines or live protocols. */
+static uint64_t agent_terminal(const struct proc_bsdinfo *b, bool *wrapped, bool *observe) {
+  struct proc_bsdinfo cursor = *b, parent;
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  uint64_t chain[20];
+  bool hook = false, git = false;
+  size_t n = 0;
+  *wrapped = *observe = false;
+  if (!(b->pbi_flags & PROC_FLAG_CONTROLT) || b->e_tpgid != b->pbi_pgid) return 0;
+  while (!(cursor.pbi_flags & PROC_FLAG_SLEADER)) {
+    if (n >= COUNT(chain) - 1 || !info(cursor.pbi_ppid, &parent) ||
+        !(parent.pbi_flags & PROC_FLAG_CONTROLT) ||
+        (parent.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
+        parent.pbi_pgid != b->pbi_pgid || parent.e_tdev != b->e_tdev ||
+        parent.e_tpgid != b->e_tpgid || proc_pidpath(parent.pbi_pid, path, sizeof(path)) <= 0)
+      return 0;
+    const char *name = base(path);
+    if (shell(name)) {
+      enum Launcher kind = terminal_launcher(parent.pbi_pid);
+      if (kind == HOOK_SHELL) hook = true;
+      else if (kind != COMMAND_SHELL) return 0;
+    } else if (EQ(name, "git")) {
+      git = *observe = true;
+    } else if (IS(name, "devqd", "devqd-lab")) {
+      char self[PROC_PIDPATHINFO_MAXSIZE];
+      if (proc_pidpath(getpid(), self, sizeof(self)) <= 0 || !EQ(path, self)) return 0;
+      *wrapped = true;
+    } else if (IS(name, "node", "bun", "bun.native", "npm", "pnpm", "yarn")) {
+      // npm exec tsc is a launcher for a finite check. A generic runtime
+      // could own a test timeout, so its descendants are accounting only.
+      if (!(n == 0 && EQ(name, "node") && EQ(b->pbi_comm, "tsc") &&
+            terminal_launcher(parent.pbi_pid) == NPM_CHECK))
+        *observe = true;
+    } else return 0;
+    chain[n++] = birthof(&parent);
+    cursor = parent;
+  }
+  if ((hook && !git) || cursor.pbi_pid != b->pbi_pgid || !info(cursor.pbi_ppid, &parent) ||
       (parent.pbi_flags & (PROC_FLAG_CONTROLT | PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
-      proc_pidpath(leader.pbi_ppid, path, sizeof(path)) <= 0 || !sponsor(base(path)))
+      proc_pidpath(cursor.pbi_ppid, path, sizeof(path)) <= 0 || !sponsor(base(path)))
     return 0;
-  return birthof(&parent);
+  chain[n++] = birthof(&parent);
+  return tag(chain, n * sizeof(*chain));
 }
 static bool protected_name(const char *s) {
   return shell(s) || sponsor(s) ||
@@ -180,7 +244,7 @@ static enum GitMode git_mode(int ac, char **av) {
   }
   if (i >= ac)
     return GIT_SKIP;
-  if (IS(av[i], "fetch", "clone", "gc", "repack", "maintenance", "index-pack", "pack-objects",
+  if (IS(av[i], "fetch", "clone", "push", "gc", "repack", "maintenance", "index-pack", "pack-objects",
          "multi-pack-index", "commit-graph", "fsck"))
     return GIT_BEFORE_EXEC;
   if (!IS(av[i], "log", "rev-list", "grep", "blame", "show", "ls-tree", "shortlog"))
@@ -267,9 +331,22 @@ static bool script_runner(const char *path) {
    without an explicit script can open a prompt on the terminal. */
 static bool terminal_batch(const char *exe, int ac, char **av) {
   if (ac < 2 || interactive_args(ac, av)) return false;
+  if (IS(exe, "tsc", "tsgo") && EQ(base(av[0]), exe) && ac == 2 && EQ(av[1], "--noEmit"))
+    return true;
   if (test_command(exe, ac, av)) {
-    for (int i = 2; i < ac; i++)
-      if (av[i][0] == '-') return false;
+    for (int i = 2; i < ac; i++) {
+      const char *arg = av[i];
+      if (arg[0] != '-' || IS(arg, "--isolate", "--coverage", "--bail", "--only",
+                             "--pass-with-no-tests", "--concurrent", "--randomize")) continue;
+      if (IS(arg, "--timeout", "--rerun-each", "--max-concurrency", "--seed")) {
+        if (++i == ac) return false;
+        arg = av[i];
+      } else if (!strncmp(arg, "--timeout=", 10) || !strncmp(arg, "--rerun-each=", 13) ||
+                 !strncmp(arg, "--max-concurrency=", 18) || !strncmp(arg, "--seed=", 7)) {
+        arg = strchr(arg, '=') + 1;
+      } else return false;
+      if (!*arg || strspn(arg, "0123456789") != strlen(arg)) return false;
+    }
     return true;
   }
   if (!EQ(exe, "node") || !EQ(base(av[0]), "node") || !script_runner(av[1]) ||
@@ -313,6 +390,18 @@ static const char *entry_label(const char *path) {
 static const char *operation(int ac, char **av) {
   if (ac < 2)
     return "unknown";
+  int verb = run_index(base(av[0]), ac, av);
+  if (verb) {
+    const char *task = run_task(verb, ac, av);
+    // Only public categories cross the classifier boundary.
+    if (task) {
+      static const char *const actions[] = {"build", "test", "check", "compile", "lint",
+                                            "bundle", "typecheck", "format", "link"};
+      for (size_t i = 0; i < COUNT(actions); i++)
+        if (EQ(task, actions[i])) return actions[i];
+    }
+    if (verb > 1) return "run";
+  }
   const char *path = runtime_path(ac, av);
   if (path) {
     const char *label = script_label(path);
@@ -369,8 +458,19 @@ static bool identify(Job *j, const char *path, bool browser) {
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
-  if (j->terminalParent)
-    ok = ok && complete && terminal_batch(j->exe, ac, av);
+  if (ok && j->terminalParent) {
+    if (!complete) ok = false;
+    else if (!terminal_batch(j->exe, ac, av)) {
+      // Charge a build helper without giving it terminal control privileges.
+      const char *entry = runtime_path(ac, av);
+      const char *label = entry ? script_label(entry) : NULL;
+      ok = (EQ(j->exe, "node") && label && !script_runner(entry) &&
+            !IS(entry_label(entry), "language-service", "browser-tool")) ||
+           (test_image(j->exe) && ac > 1 && IS(av[1], "lint", "check", "build", "run")) ||
+           IS(j->exe, "esbuild", "tsc", "tsgo", "rustc", "clang", "clang++", "ffmpeg");
+      j->terminalObserve = true;
+    }
+  }
   j->testRunner = test_command(j->exe, ac, av);
   j->detachedTest = complete && j->testRunner;
   if (EQ(j->exe, "git")) {

@@ -58,7 +58,7 @@ DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API
 **Reading the menu**
 
 - **Reviewed** counts cached patterns. Development and protected include tentative guesses. Uncertain means Jev could not pick a role. **Low confidence** counts guesses below 85%.
-- **Suggested now** counts potential changes among patterns seen in the last five seconds. **Since start** counts workers actually paused or excluded from management because of Jev. Neither measures accuracy.
+- **Suggested now** counts potential changes among patterns seen in the last five seconds. **Since start** counts workers actually paused or excluded from management because of Jev. Hover over **Since start** for cached matches, local agreement, missing evidence, low confidence and new queue eligibility. These counts reset when the controller restarts. They do not measure classification accuracy.
 - **Usage today** shows calls and input tokens since midnight UTC. Calls include key verification, unsuccessful attempts and earlier versions. DevQ has no daily call cap. TypeSafe billing and provider rate limits still apply. Matching pending inputs share a call. If Jev is uncertain, the same eight labels can reuse that answer until its original six-hour expiry. This saves calls across projects without granting any control.
 
 **Apply roles to new jobs** uses cached roles in Automatic mode. DevQ uses the lower of model confidence and winning probability. These starting thresholds are conservative settings, pending validation on more workloads.
@@ -72,6 +72,8 @@ DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API
 | Protect another potential session, service or personal app | 85% |
 
 Local signals come from the task or tool family, project or toolchain installation and a build parent. Only independent workers without children or open sockets can be paused. DevQ still enforces observation, FIFO, browser checks, thermal and memory limits. Manual mode only observes. A late answer cannot pause an existing job.
+
+Bun and Deno tasks launched with `run` have separate local learning histories. DevQ uses a keyed digest of the task name so a preview server cannot exempt a build in the same folder. If DevQ cannot identify the task after `run`, it skips learning and uses local resource checks.
 
 Only fixed categories for the tool, operation, parent, ancestor, launch, origin, entry point and behavior go to Jev. Commands, paths, unknown names, environment values, IDs and resource readings stay local.
 
@@ -100,7 +102,9 @@ The scheduler publishes a private snapshot of current holds using numeric identi
 
 DevQ checks the current account roughly five times per second. A noninteractive shell, an agent parent, or a headless runner capturing its child's output through a pipe can establish batch work. There is no list of required projects, commands, languages or test frameworks. A weaker match can get lower priority only. DevQ uses worker CPU time and physical footprint to detect expensive jobs. The starting threshold is half a CPU core sustained over a short moving average, or a footprint of 1/64 of physical RAM.
 
-**Agent terminals** have a narrow exception. A headless agent must own a dedicated foreground session, either directly through its worker or through DevQ’s own wrapper. DevQ recognizes simple Bun tests and Node launches of vite-node, tsx or ts-node with an explicit script and limited options. Shells, prompts, ordinary terminal windows and recognized watch modes stay outside this path. A worker with children or sockets can be counted without being paused. Direct launches can give Jev the fixed category `agent-terminal`. Wrapped launches stay local.
+**Agent terminals** require a dedicated foreground session owned by a headless agent. DevQ follows noninteractive shells such as `zsh -c` and its own wrapper. It can queue `tsc --noEmit` checks, finite Bun tests including `--isolate`, and explicit Node scripts launched with vite-node, tsx or ts-node. Interactive shells, watch modes, debuggers and unknown test flags stay outside this path.
+
+DevQ rechecks the foreground group and parent identities before changing a worker’s priority or pausing it. It can count build helpers, workers under package managers, live Git hooks, detached automated browsers, and workers with children or sockets without pausing them. Direct launches can give Jev the fixed category `agent-terminal`. Wrapped launches stay local.
 
 An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. DevQ compares birth times with the previous successful scan so a delay in sampling preserves eligibility for new work. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ suspends eligible new leaf processes individually with SIGSTOP. It releases them with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
 
@@ -147,7 +151,7 @@ DevQ can queue a headless `bun test` runner. Once a test starts, its timeout kee
 
 Keep the wrapper running until the worker exits. When starting separate test sessions, put the wrapper inside each session. If a launcher exits first, DevQ can still recognize a new headless Bun test session. It leaves watch mode, interactive terminals and unrelated orphan processes alone.
 
-For expensive Git operations, use `devq run -- git fetch` or `devq run -- git log --all`. The wrapper waits in the shared queue before Git starts. A cancelled request starts nothing. A running transfer, maintenance task or nested helper is measured without suspending it mid-operation. A heavy headless read such as a standalone history search can also join the queue automatically. Normal status checks, commits and pushes remain outside this mechanism.
+For expensive Git operations, use `devq run -- git fetch` or `devq run -- git log --all`. The wrapper waits in the shared queue before Git starts. A cancelled request starts nothing. A running transfer, maintenance task or nested helper is measured without suspending it mid-operation. A heavy headless read such as a standalone history search can also join the queue automatically. Wrapped pushes wait before Git starts so a heavy pre-push hook can be paced safely. Status checks and commits stay outside this mechanism.
 
 ## Protections and limits
 

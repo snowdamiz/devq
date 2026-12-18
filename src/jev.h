@@ -17,6 +17,9 @@ static JevSample samples[MAXJ];
 static JevRole roles[MAXP];
 static int sampleCount, roleCount, jevMissed, jevProtected;
 static unsigned long jevQueued, jevExcluded;
+static struct {
+  unsigned long matches, agree, evidence, confidence, promotions;
+} jevDecisions;
 static ino_t roleFile;
 static bool jevEnabled, jevApply, jevPublishing;
 
@@ -82,7 +85,7 @@ static bool build_action(const char *op) {
 }
 static bool ambiguous(const Job *j) {
   if (!j->key || !j->completeArgs || !j->operation || !j->origin || !j->launchScope ||
-      j->testRunner || EQ(j->exe, "git") || protected_name(j->exe))
+      j->testRunner || j->terminalObserve || EQ(j->exe, "git") || protected_name(j->exe))
     return false;
   /* A compiler is unambiguous under an agent, but the same tool launched
      by an unfamiliar service has no trusted batch ancestry. */
@@ -101,7 +104,7 @@ static const char *parent_label(const char *n) {
   return "other";
 }
 static const char *launch_label(const Job *j) {
-  if (j->terminalParent) return j->sessionLeader ? "agent-terminal" : "wrapper";
+  if (j->terminalParent) return j->terminalWrapped ? "wrapper" : "agent-terminal";
   if (j->launchScope == INDIRECT) return "indirect";
   if (j->launchScope == REVIEW) return "service";
   const char *label = "runner";
@@ -181,6 +184,25 @@ static enum RoleChange compare_role(JevSample s, JevRole r) {
   }
   return UNCHANGED;
 }
+/* Count exact cached matches once on fresh launches, never on the
+   periodic suggestions feed or a subsequent safety recheck. */
+static enum RoleChange assess_role(JevSample s, JevRole role) {
+  if (!role.kind || EQ(s.launch, "wrapper")) return UNCHANGED;
+  jevDecisions.matches++;
+  enum RoleChange change = compare_role(s, role);
+  if (change == PROMOTE) jevDecisions.promotions++;
+  if (change != UNCHANGED) return change;
+  bool worker = role.kind == 'w' || role.kind == 'b';
+  if (worker == s.batch) {
+    jevDecisions.agree++;
+  } else {
+    // Would perfect confidence change this decision under the same rules?
+    role.score = 1000;
+    if (compare_role(s, role) == UNCHANGED) jevDecisions.evidence++;
+    else jevDecisions.confidence++;
+  }
+  return UNCHANGED;
+}
 /* Called only on first discovery. An in-flight API answer cannot park a
    running process. Absence, uncertainty and manual mode preserve local rules. */
 static bool jev_discover(Job *j, bool hasChildren) {
@@ -190,7 +212,7 @@ static bool jev_discover(Job *j, bool hasChildren) {
   if (review && jevPublishing && (s.evidence || !EQ(s.tool, "other") || EQ(s.ancestor, "builder")))
     remember(s);
   if (!jevApply || j->guarded || !j->learnable) return !review;
-  enum RoleChange change = compare_role(s, role_for(s.key));
+  enum RoleChange change = assess_role(s, role_for(s.key));
   if (change == PROMOTE) {
     j->rolePromoted = j->eligible = true;
     j->priorityOnly = false;

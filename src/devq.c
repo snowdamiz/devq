@@ -91,6 +91,7 @@ typedef struct {
   bool completeArgs, rolePromoted, roleProtect;
   uint64_t terminalParent;
   uint32_t terminalDevice;
+  bool terminalWrapped, terminalObserve;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold;

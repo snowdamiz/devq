@@ -57,12 +57,12 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         wait(lambda: "Waiting 1 " in status() and inbox.exists())
         assert not lines()
         print("PASS explicit DevQ worker still queues locally and consumes no Jev request")
-        args = ("run", "--token", "private-value")
+        args = ("run", "preview", "--token", "private-value")
         worker = start("bun", *args)
         wait(lambda: len(lines()) == 1 and f"{worker.pid}  waiting" in status())
         text = inbox.read_text()
         assert " bun run " in text and "standalone leaf" in text and "Jev mode observe" in status()
-        assert all(x not in text for x in ["private", "token", str(state), "test", "idle"])
+        assert all(x not in text for x in ["private", "preview", "token", str(state), "test", "idle"])
         assert len(text.split()) == 9 and text.split()[-1] == "unknown"
         assert inbox.stat().st_mode & 0o077 == 0
         print("PASS only ambiguous heavy workers reach the private categorical feed")
@@ -85,6 +85,12 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
         wait(lambda: f"{build.pid}  waiting" in status())
         assert "Jev queued 0   Jev protected 1" in status()
         print("PASS server role protects a repeat launch only, known tests retain their local queue")
+        unrelated = [start("bun", "run", task, *args[2:]) for task in ("build", "lint", "private-custom")]
+        wait(lambda: all(f"{p.pid}  waiting" in status() for p in unrelated))
+        wait(lambda: len(lines()) == 2)
+        assert all(x not in inbox.read_text() for x in ("private", "preview", "token"))
+        assert "Jev protected 1 " in status() and "Jev matches 1 " in status()
+        print("PASS a preview role cannot exempt build, lint or unrelated private package scripts")
         manual = state / "policy.automatic"
         manual.touch()
         wait(lambda: "Jev mode observe" in status())
@@ -143,6 +149,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
         wait(lambda: f"{third}  waiting" in status())
         assert all(f"{pid}  priority" in status() for pid in (first, second))
         assert "Jev queued 1   Jev protected 0" in status()
+        assert "Jev matches 1 " in status() and "Jev promotions 1" in status()
         print("PASS opt-in only queues the new build child with a matching local parent and role")
         (state / "jev-apply-v3").unlink()
         wait(lambda: "Jev mode observe" in status())
@@ -167,9 +174,9 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
     inbox = state / "jev-inbox-v3"
     (state / "jev-enabled").touch()
     (state / "jev-apply-v3").touch()
-    (state / "profiles").write_text("node 300 1\nbun 300 1\n")
+    (state / "profiles").write_text("node 120 1\nbun 120 1\ntsc 120 1\n")
     (state / "meter").write_text("2 0 1 4 .65")
-    for name in ("node", "bun", "devq-agent", "terminal-host"):
+    for name in ("node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome"):
         shutil.copy2(root / "build/worker", state / name)
     parents = []
 
@@ -188,6 +195,8 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         excluded = [terminal(*script, parent="terminal-host"), terminal(), terminal("--interactive"),
                     terminal(*script, "--watch"), terminal(*script, "--inspect"),
                     terminal("test", "--hot", exe="bun"), terminal("server.js")]
+        excluded += [terminal("test", "--isolate", flag, exe="bun")
+                     for flag in ("--watch", "--inspect", "--mystery")]
         worker = terminal(*script)
         test = terminal("test", "private.test.ts", exe="bun")
         wait(lambda: all(f"{pid}  waiting" in status() for pid in (worker, test)))
@@ -212,10 +221,65 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
             row = sp.check_output(["ps", "-p", str(pid), "-o", "state=,nice="], text=True).split()
             assert "T" not in row[0] and int(row[1]) == 0, (pid, row)
         print("PASS only fresh dedicated agent batch terminals queue and expose categorical context")
+
+        def shell(argv, parent="devq-agent"):
+            return terminal("-f", "-c", '"$@"; return $?', "cmd", *argv, parent=parent, exe="/bin/zsh")
+
+        def why(pid):
+            return json.loads(sp.check_output([*client, "why", "--json", str(pid)], cwd=state))
+
+        cmd = [state / "node", *script]
+        human = shell(cmd, parent="terminal-host")
+        shell_job = shell(cmd)
+        shell_wrapper = shell([*client, "run", "--", *cmd])
+        isolated = terminal("test", "--isolate", "suite.test.ts", exe="bun")
+        iso_wrapper = terminal(*client[1:], "run", "--", state / "bun", "test",
+                               "--isolate", "suite.test.ts", exe=client[0])
+        helper = terminal("scripts/compile.ts")
+        wait(lambda: "Waiting 7 " in status() and f"{helper}  accounted" in status())
+        jobs = [shell_job, shell_wrapper, isolated, iso_wrapper]
+        wait(lambda: all(why(pid)["state"] == "waiting" for pid in jobs))
+        held = [why(pid)["workers"][0]["pid"] for pid in jobs]
+        assert len(set(held)) == 4 and held[2] == isolated
+        assert all(f"{pid}  waiting" in status() for pid in held)
+        assert why(human)["state"] == "clear"
+        for pid in (human, shell_job, shell_wrapper, iso_wrapper, helper):
+            row = sp.check_output(["ps", "-p", str(pid), "-o", "state=,nice="], text=True).split()
+            assert "T" not in row[0] and int(row[1]) == 0, (pid, row)
+        wait(lambda: len(lines()) == 2)
+        assert all(line.split()[4] == "agent-terminal" for line in lines())
+        print("PASS direct and wrapped agent shell workers queue while human terminals and parents stay clear")
+        print("PASS isolated Bun tests queue with and without a wrapper and helpers are accounting only")
+        # Reproduce an npm process title rewritten after exec and an attached
+        # TypeScript child. The parent and a watch-mode control stay untouched.
+        npm = terminal("-f", "-c", 'exec -a "npm exec tsc --noEmit " "$@"', "cmd", state / "node",
+                       "relay", state / "tsc", "--noEmit", exe="/bin/zsh")
+        watch = terminal("--noEmit", "--watch", exe="tsc")
+        wait(lambda: why(npm)["state"] == "waiting")
+        compiler = why(npm)["workers"][0]["pid"]
+        assert compiler != npm
+        wait(lambda: f"{compiler}  waiting" in status())
+        assert why(watch)["state"] == "clear" and f"{watch}  " not in status()
+        print("PASS npm type check queues at the compiler while watch mode stays clear")
+
+        (state / "hooks").mkdir()
+        (state / "hooks/pre-push").write_text('"$@"\nexit $?\n')
+        hook = shell([state / "git", "relay", "/bin/bash", "hooks/pre-push",
+                      state / "bun", "relay", state / "bun", "lint"])
+        browser = terminal("detached-gate", state / "chrome", "gate", "--headless=new", exe="node")
+        try:
+            wait(lambda: any("accounted" in l and l.endswith("  bun") for l in status().splitlines()))
+            wait(lambda: f"chrome  [1 process, parent {browser}]" in status())
+            assert why(hook)["state"] == why(browser)["state"] == "clear"
+            assert "Waiting 8 " in status()
+            print("PASS Git hooks and detached automated Chrome count without suspending live protocols")
+        finally:
+            (state / "finish").touch()
+        wait(lambda: "chrome  [" not in status())
         (state / "meter.new").write_text("2 0 1 1 .15")
         (state / "meter.new").replace(state / "meter")
-        wait(lambda: all(f"{pid}  running" in status() for pid in (worker, test, wrapped)))
-        assert "Released 3 " in status()
+        wait(lambda: all(f"{pid}  running" in status() for pid in (worker, test, wrapped, *held, compiler)))
+        assert "Released 8 " in status()
         print("PASS terminal workers resume on recovery without stopping their agent sessions")
     finally:
         if daemon and daemon.poll() is None:

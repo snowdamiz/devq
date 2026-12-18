@@ -11,6 +11,17 @@
 #include <util.h>
 
 int main(int argc, char **argv) {
+  if (argc >= 3 && (!strcmp(argv[1], "relay") || !strcmp(argv[1], "detached-gate"))) {
+    pid_t child = fork();
+    if (child < 0) return 6;
+    if (!child) {
+      if (!strcmp(argv[1], "detached-gate") && setsid() < 0) _exit(7);
+      execv(argv[2], argv + 2);
+      _exit(8);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child ? 0 : 9;
+  }
   if (argc >= 3 && !strcmp(argv[1], "agent-pty")) {
     int master, status;
     pid_t child = forkpty(&master, NULL, NULL, NULL);

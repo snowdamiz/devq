@@ -142,7 +142,7 @@ struct JevSettings: View {
           Text("Since start").foregroundStyle(.secondary)
           Spacer()
           Text("\(queued) queued · \(protected) protected").monospacedDigit()
-        }.help("Jobs paused or protected by Jev since the controller started.")
+        }.help(snapshot.jevImpactHelp)
       }
       Hairline()
       HStack {

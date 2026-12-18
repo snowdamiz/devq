@@ -800,6 +800,15 @@ static void test_roles(void) {
   j.launchScope = BATCH;
   JevSample batch = context_for(&j, "leaf");
   assert(batch.key != dev.key);
+  assert(assess_role(batch, worker) == UNCHANGED);
+  assert(assess_role(plain, worker) == UNCHANGED);
+  assert(assess_role(dev, (JevRole){.kind = 'w', .score = 899}) == UNCHANGED);
+  assert(assess_role(dev, worker) == PROMOTE);
+  assert(assess_role(dev, (JevRole){0}) == UNCHANGED);
+  assert(compare_role(dev, worker) == PROMOTE);
+  assert(jevDecisions.matches == 4 && jevDecisions.agree == 1 && jevDecisions.evidence == 1 &&
+         jevDecisions.confidence == 1 && jevDecisions.promotions == 1);
+  puts("PASS Jev launch counters exclude cache misses and later eligibility checks");
   for (const char *p = "asipo"; *p; p++)
     assert(compare_role(batch, (JevRole){.kind = *p, .score = 850}) == PROTECT);
   JevRole session = {.kind = 'i', .score = 700};
@@ -834,6 +843,17 @@ static void test_roles(void) {
   assert(!runtime_path(3, preload));
   assert(EQ(entry_label(runtime_path(4, preload)), "test-runner"));
   char *cmd[] = {"node", "node_modules/.bin/vite-node", "--config", "private.mjs", "work.ts", "--only=one"};
+  char *flags[] = {"bun", "test", "--isolate", "--timeout=20000", "--seed", "100", "suite.ts"};
+  assert(terminal_batch("bun", 7, flags));
+  assert(!terminal_batch("bun", 5, flags));
+  flags[5] = "NaN";
+  assert(!terminal_batch("bun", 7, flags));
+  const char *excluded[] = {"--watch", "--hot", "--inspect", "--interactive", "--other", "--timeout="};
+  for (size_t i = 0; i < COUNT(excluded); i++) {
+    flags[3] = (char *)excluded[i];
+    assert(!terminal_batch("bun", 4, flags));
+  }
+  puts("PASS isolated terminal tests accept finite options and reject interactive or ambiguous flags");
   assert(terminal_batch("node", 6, cmd));
   assert(!terminal_batch("node", 4, cmd));
   cmd[5] = "--watch";
@@ -917,6 +937,27 @@ int main(void) {
   char *two[] = {"x", "kernel.test", "--token", "OTHER"};
   assert(signature("x", 4, one) == signature("x", 4, two));
   assert(signature("y", 4, one) != signature("x", 4, two));
+  char *task[] = {"bun", "run", "preview", "--token", "one"};
+  uint64_t preview = signature("bun", 5, task);
+  task[4] = "two";
+  assert(preview && signature("bun", 5, task) == preview && EQ(operation(5, task), "run"));
+  task[2] = "build";
+  uint64_t buildKey = signature("bun", 5, task);
+  assert(buildKey && buildKey != preview && EQ(operation(5, task), "build"));
+  task[2] = "lint";
+  assert(signature("bun", 5, task) != buildKey && EQ(operation(5, task), "lint"));
+  task[2] = "--silent";
+  task[3] = "private-one";
+  uint64_t opaque = signature("bun", 4, task);
+  task[3] = "private-two";
+  assert(opaque && signature("bun", 4, task) != opaque && EQ(operation(4, task), "run"));
+  char *prefixed[] = {"bun", "--bun", "run", "preview"};
+  uint64_t before = signature("bun", 4, prefixed);
+  prefixed[3] = "build";
+  assert(before && signature("bun", 4, prefixed) != before && EQ(operation(4, prefixed), "build"));
+  task[2] = "--token";
+  assert(!signature("bun", 4, task) && !local_key(getpid(), 0));
+  puts("PASS private task keys separate run selectors and ignore credential values");
   int cwd = open(".", O_RDONLY);
   uint64_t here = local_key(getpid(), signature("x", 4, one));
   assert(cwd >= 0 && here && here == local_key(getpid(), signature("x", 4, two)));

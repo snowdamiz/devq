@@ -125,12 +125,21 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-coverage-') as tmp:
 
         pressure(4)
         wait(lambda: 'VM pressure 4' in status())
+        push = start(client, 'client', state, 'run', '--', probe, 'push', 'origin')
+        expect(push.pid)
+        assert why(str(push.pid))['state'] == 'waiting'
+        assert (work / 'invoked').read_text() == 'fetch\n'
+        pressure(1)
+        assert push.wait(timeout=6) == 23 and (work / 'invoked').read_text() == 'fetch\npush\n'
+        print('PASS wrapped push waits before the transfer or its hooks start', flush=True)
+        pressure(4)
+        wait(lambda: 'VM pressure 4' in status())
         pending = start(client, 'client', state, 'run', '--', probe, 'clone')
         expect(pending.pid)
         pending.terminate()
         pending.wait(timeout=3)
         expect()
-        assert (work / 'invoked').read_text() == 'fetch\n'
+        assert (work / 'invoked').read_text() == 'fetch\npush\n'
         print('PASS cancelled Git request never starts', flush=True)
 
         runner = sp.Popen([bun, 'test', '--isolate', 'deadline'], cwd=work, start_new_session=True,

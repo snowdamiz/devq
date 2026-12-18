@@ -18,11 +18,38 @@ static uint64_t tag(const void *text, size_t len) {
   memcpy(&v, digest, sizeof(v));
   return v ? v : 1;
 }
+/* A task after "run" is part of the workload identity. It may be a private
+   package script, so only mix its keyed digest into the local signature.
+   Unknown option layouts cannot safely identify a task by position. */
+static bool task_switch(const char *arg) {
+  return IS(arg, "--silent", "--bun", "--no-env-file", "--if-present");
+}
+static int run_index(const char *exe, int ac, char **av) {
+  if (!IS(exe, "bun", "bun.native", "deno")) return 0;
+  int i = 1;
+  while (i < ac && task_switch(av[i])) i++;
+  return i < ac && EQ(av[i], "run") ? i : 0;
+}
+static const char *run_task(int verb, int ac, char **av) {
+  int i = verb + 1;
+  while (i < ac && task_switch(av[i])) i++;
+  if (i < ac && EQ(av[i], "--")) i++;
+  return i < ac && *av[i] && av[i][0] != '-' ? av[i] : NULL;
+}
 static uint64_t signature(const char *exe, int ac, char **av) {
   /* Only structural tokens. Drop values, IDs, numbers, paths and anything
      following a flag that may be a secret. Hash the result before returning. */
   char shape[768] = {0};
-  strlcpy(shape, exe, sizeof(shape));
+  int verb = run_index(exe, ac, av);
+  if (verb) {
+    const char *task = run_task(verb, ac, av);
+    if (!task) return 0;
+    // Separate these keys from the old "run" bucket. Flags and arguments
+    // after the task do not participate in the task digest.
+    snprintf(shape, sizeof(shape), "task-v2|%s|%016llx", exe, tag(task, strlen(task)));
+  } else {
+    strlcpy(shape, exe, sizeof(shape));
+  }
   for (int i = 1; i < ac && i <= 10; i++) {
     const char *s = av[i];
     if (IS(s, "--", "-c", "-e", "--eval", "--token", "--password", "--secret"))
@@ -53,6 +80,7 @@ static uint64_t signature(const char *exe, int ac, char **av) {
 /* Bind the shape to the directory at discovery, including across renames.
    Missing metadata must never turn into a shared, account-wide prediction. */
 static uint64_t local_key(pid_t pid, uint64_t shape) {
+  if (!shape) return 0;
   struct proc_vnodepathinfo info;
   if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) != sizeof(info))
     return 0;
@@ -63,6 +91,7 @@ static uint64_t local_key(pid_t pid, uint64_t shape) {
   return tag(scope, sizeof(scope));
 }
 static Pattern *pattern(uint64_t key) {
+  if (!key) return NULL;
   for (int i = 0; i < nPatterns; i++)
     if (patterns[i].key == key)
       return patterns + i;

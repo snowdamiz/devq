@@ -74,7 +74,7 @@ static void collect_browsers(void) {
     pid_t pid = p->kp_proc.p_pid, parent = p->kp_eproc.e_ppid;
     if (pid <= 1 || (unsigned)pid >= COUNT(treeOf) || parent <= 1 ||
         p->kp_proc.p_stat == SZOMB || (p->kp_proc.p_flag & (P_TRACED | P_CONTROLT)) ||
-        protected_name(p->kp_proc.p_comm) || scope(pid) != BATCH)
+        protected_name(p->kp_proc.p_comm))
       continue;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(pid, path, sizeof(path)) <= 0 || system_path(path) ||
@@ -89,6 +89,14 @@ static void collect_browsers(void) {
     if (HAS(path, "/devq-sandbox-"))
       continue;
 #endif
+    // An automated browser can detach from its launching terminal. Only
+    // accept the direct verified agent parent for this accounting path.
+    if (scope(pid) != BATCH) {
+      struct proc_bsdinfo launcher;
+      bool wrapped, observe;
+      if (!info(parent, &launcher) || (launcher.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
+          !agent_terminal(&launcher, &wrapped, &observe)) continue;
+    }
     Job candidate = {.pid = pid};
     if (!identify(&candidate, path, true))
       continue;

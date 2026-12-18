@@ -109,9 +109,13 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
   if (!j->terminalParent) return !(b->pbi_flags & PROC_FLAG_CONTROLT);
   char path[PROC_PIDPATHINFO_MAXSIZE];
   Job current = *j;
-  return j->terminalDevice == b->e_tdev && agent_terminal(b) == j->terminalParent &&
+  bool wrapped, observe;
+  return !j->terminalObserve && j->terminalDevice == b->e_tdev &&
+         agent_terminal(b, &wrapped, &observe) == j->terminalParent &&
+         !observe && wrapped == j->terminalWrapped &&
          j->key && proc_pidpath(j->pid, path, sizeof(path)) > 0 &&
-         identify(&current, path, false) && current.image == j->image && current.key == j->key;
+         identify(&current, path, false) && !current.terminalObserve &&
+         current.image == j->image && current.key == j->key;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
   return !dry && !j->guarded && !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
@@ -194,12 +198,14 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   if (old && (old->birth != birthof(b) || old->image != tag(path, strlen(path))))
     old = NULL;
   if (b->pbi_flags & PROC_FLAG_CONTROLT) {
-    j->terminalParent = agent_terminal(b);
+    j->terminalParent = agent_terminal(b, &j->terminalWrapped, &j->terminalObserve);
     j->terminalDevice = b->e_tdev;
     if (!j->terminalParent) return false;
   }
   if (old && (old->terminalParent != j->terminalParent ||
-              old->terminalDevice != j->terminalDevice)) return false;
+              old->terminalDevice != j->terminalDevice ||
+              old->terminalWrapped != j->terminalWrapped ||
+              (j->terminalObserve && !old->terminalObserve))) return false;
   bool orphan = b->pbi_ppid == 1;
   bool session = (b->pbi_flags & PROC_FLAG_SLEADER) != 0;
   if (old) {
@@ -272,7 +278,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   }
   if (!old) {
     j->learnable = fresh_worker(r.ri_proc_start_abstime, mach_absolute_time());
-    j->guarded |= !j->learnable;
+    j->guarded |= !j->learnable || j->terminalObserve;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
     // A review-only process has no retained job record. Only its first
@@ -355,10 +361,17 @@ static void collect(void) {
                  (p->kp_eproc.e_ppid <= 1 && !test_image(p->kp_proc.p_comm))))
       continue;
     bool terminal = p->kp_proc.p_flag & P_CONTROLT;
-    if ((p->kp_proc.p_flag & P_TRACED) ||
-        (terminal && !(p->kp_eproc.e_flag & EPROC_SLEADER) &&
-         p->kp_eproc.e_ppid != p->kp_eproc.e_pgid))
-      continue;
+    if (p->kp_proc.p_flag & P_TRACED) continue;
+    if (terminal) {
+      struct kinfo_proc *leader = lookup(p->kp_eproc.e_pgid);
+      if (!leader || !(leader->kp_eproc.e_flag & EPROC_SLEADER)) continue;
+      struct kinfo_proc *agent = lookup(leader->kp_eproc.e_ppid);
+      // Reject human terminals before looking at any shell arguments.
+      char path[PROC_PIDPATHINFO_MAXSIZE];
+      if (!agent || (agent->kp_proc.p_flag & (P_CONTROLT | P_TRACED)) ||
+          proc_pidpath(agent->kp_proc.p_pid, path, sizeof(path)) <= 0 || !sponsor(base(path)))
+        continue;
+    }
     struct proc_bsdinfo b;
     if (!info(pid, &b) ||
         terminal != !!(b.pbi_flags & PROC_FLAG_CONTROLT) ||

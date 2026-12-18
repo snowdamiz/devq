@@ -173,10 +173,12 @@ static void status(FILE *out, Meter m) {
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   "
           "Jev mode %s   Jev candidates %d   Jev exclusions %d   "
-          "Jev queued %lu   Jev protected %lu   Completed/min %u\n",
+          "Jev queued %lu   Jev protected %lu   "
+          "Jev matches %lu   Jev agree %lu   Jev evidence %lu   Jev confidence %lu   Jev promotions %lu   Completed/min %u\n",
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes,
           jevApply ? "apply" : jevEnabled ? "observe" : "off", jevMissed, jevProtected, jevQueued, jevExcluded,
-          completed_minute(completion_second(), 0));
+          jevDecisions.matches, jevDecisions.agree, jevDecisions.evidence, jevDecisions.confidence,
+          jevDecisions.promotions, completed_minute(completion_second(), 0));
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"
