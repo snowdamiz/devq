@@ -58,6 +58,50 @@ def answer_all():
         published.update(keys)
 
 
+with tempfile.TemporaryDirectory(prefix="devq-sandbox-automation-") as tmp:
+    state = Path(tmp).resolve()
+    inbox = state / "jev-inbox-v4"
+    (state / "jev-enabled-v4").touch()
+    (state / "meter").write_text("2 0 1 1 .15")
+    app = state / "Example.app/Contents/MacOS/Example Viewer"
+    app.parent.mkdir(parents=True)
+    shutil.copy2(root / "build/worker", app)
+    processes = []
+    daemon = None
+
+    def app_rows():
+        return [r for line in lines() if (r := line.split("\t"))[1] == app.name]
+
+    try:
+        for args in [(), ("--remote-debugging-port=9000",), ("--", "--headless"),
+                     ("--headless", "--type=renderer"), ("--remote-debugging-pipe", "-contentproc"),
+                     ("--headless=private-mode",), ("--remote-debugging-pipe",),
+                     (*["--ignored"] * 52, "--user-data-dir=/private/profile", "--headless=new",
+                      "--remote-debugging-pipe", "--headless", "--auth=private-value")]:
+            processes.append(sp.Popen([app, "idle", *args], cwd=state, start_new_session=True, stdout=sp.PIPE))
+        daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
+        wait(lambda: len(app_rows()) == 1 and "Jev scanned 8 " in status())
+        assert len(app_rows()[0]) == 5
+        basic_key = app_rows()[0][0]
+        (state / "jev-context-v1").touch()
+        wait(lambda: len(app_rows()) == 4)
+        rows = app_rows()
+        assert len({r[0] for r in rows}) == 4 and any(len(r) == 5 and r[0] == basic_key for r in rows)
+        assert {tuple(r[5:]) for r in rows if len(r) > 5} == {
+            ("", "", "", flags, "", "", "000") for flags in
+            ("--headless", "--remote-debugging-pipe", "--headless --remote-debugging-pipe")}
+        assert not any(word in inbox.read_text() for word in ("private", "--auth", "ignored", str(state)))
+        (state / "jev-context-v1").unlink()
+        wait(lambda: len(app_rows()) == 1 and len(app_rows()[0]) == 5)
+        print("PASS bundled automation uses only switch names, separates personal launches and honors context consent")
+    finally:
+        if daemon and daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=5)
+        for p in reversed(processes):
+            stop_fixture(p)
+
+
 with tempfile.TemporaryDirectory(prefix="devq-sandbox-ipc-") as tmp:
     state = Path(tmp).resolve()
     inbox = state / "jev-inbox-v4"
@@ -324,7 +368,10 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         (state / "hooks/pre-push").write_text('"$@"\nexit $?\n')
         hook = shell([state / "git", "relay", "/bin/bash", "hooks/pre-push",
                       state / "bun", "relay", state / "bun", "lint"])
-        browser = terminal("detached-gate", state / "chrome", "gate", "--headless=new", exe="node")
+        bundled = state / "Viewer.app/Contents/MacOS/chrome"
+        bundled.parent.mkdir(parents=True)
+        shutil.copy2(root / "build/worker", bundled)
+        browser = terminal("detached-gate", bundled, "gate", "--headless=new", "--remote-debugging-pipe", exe="node")
         unlabeled = terminal("detached-gate", state / "fresh-viewer", "gate", "--headless=new", exe="node")
         try:
             wait(lambda: keys("chrome") and keys("fresh-viewer"))

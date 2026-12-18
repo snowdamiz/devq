@@ -390,16 +390,17 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
     p++;
   while (p < end && !*p)
     p++;
-  bool automated = false;
-  bool helper = false;
+  bool headless = false, pipeMode = false, helper = false, operands = false;
   while (p < end && ac < n) {
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q)
       break;
     if (browser && ac > 0) {
-      if (IS(p, "-headless", "--headless", "--remote-debugging-pipe") ||
-          !strncmp(p, "--headless=", 11))
-        automated = true;
+      if (EQ(p, "--")) operands = true;
+      if (!operands) {
+        headless |= IS(p, "-headless", "--headless") || !strncmp(p, "--headless=", 11);
+        pipeMode |= EQ(p, "--remote-debugging-pipe");
+      }
       if (!strncmp(p, "--type=", 7) || EQ(p, "-contentproc"))
         helper = true;
     }
@@ -410,7 +411,16 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
   }
   if (browser) {
     memset_s(buf, sizeof(buf), 0, len);
-    return ac > 0 && automated && !helper;
+    if (!ac || helper || (!headless && !pipeMode)) return false;
+    if (facts) {
+      // A browser can exceed the 48-argument task limit. Only these two
+      // switch names survive the full scan, never values or other arguments.
+      if (ac != n) return false;
+      const char *options = !headless ? "--remote-debugging-pipe" :
+                            pipeMode ? "--headless --remote-debugging-pipe" : "--headless";
+      strlcpy(facts->options, options, sizeof(facts->options));
+    }
+    return true;
   }
   bool complete = ac == n && ac <= (int)COUNT(av);
   if (ac > (int)COUNT(av))

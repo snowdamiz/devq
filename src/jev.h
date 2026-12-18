@@ -195,6 +195,13 @@ static void jev_scan(void) {
         Job local = {.pid = pid};
         bool complete = read_arguments(&local, path, false, &shape, jevContext ? &sample.launch : NULL);
         shape = complete && !bundle && !protected_name(base(path)) ? local_key(pid, shape) : 0;
+      } else if (jevContext && pp > 1 && sample.flags[0] == '0' && !system_path(path) &&
+                 HAS(path, ".app/Contents/MacOS/") && !HAS(path, ".app/Contents/Frameworks/")) {
+        // App bundles skip the CLI parser. Give Jev the launch switches so
+        // an automated instance cannot reuse the ordinary app's decision.
+        Job local = {.pid = pid};
+        if (read_arguments(&local, path, true, NULL, &sample.launch))
+          strlcpy(sample.activity, "000", sizeof(sample.activity));
       }
       id->helper = 0;
       LaunchFacts *facts = &sample.launch;

@@ -111,6 +111,23 @@ struct JevChecks {
     precondition((try? JevAPI.request(state, key: "bad\nkey")) == nil)
     print("PASS basic Jev requests contain names and five booleans, bearer stays in header")
 
+    let viewer = "\(id)\tExample Viewer\tnode\t01111\t1"
+    let switches = "--headless --remote-debugging-pipe"
+    let headless = viewer + "\t\t\t\t\(switches)\t\t\t000"
+    let engine = JevState.parse(Substring(headless))!.1
+    let personal = JevState.parse(Substring(viewer))!.1
+    precondition(engine.context?.command == "Example Viewer " + switches)
+    precondition(engine.context?.options == ["--headless", "--remote-debugging-pipe"])
+    precondition(personal.context == nil && personal.fingerprint != engine.fingerprint)
+    for option in ["--headless", "--remote-debugging-pipe"] {
+      precondition(JevState.parse(Substring(headless.replacingOccurrences(of: switches, with: option))) != nil)
+    }
+    for invalid in ["--type", "--private", "--headless=new", "--headless --token", "--remote-debugging-port"] {
+      precondition(JevState.parse(Substring(headless.replacingOccurrences(of: switches, with: invalid))) == nil)
+    }
+    precondition(JevState.parse(Substring(headless.replacingOccurrences(of: "01111", with: "00111"))) == nil)
+    print("PASS app launch options disambiguate the same executable without accepting arbitrary flags or values")
+
     let basicHelper = "\(id)\tshared-name\tunknown\t00000\t0"
     let persistent = basicHelper + String(repeating: "\t", count: 7) + "100"
     let service = JevState.parse(Substring(persistent))!.1

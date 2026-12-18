@@ -27,8 +27,11 @@ struct JevState: Encodable, Equatable {
       // supplies the command, with the same persistence flag as other tasks.
       let persistenceOnly = c.count == 12 && c[2] == "unknown" && c[3].hasPrefix("00") &&
         c[5...10].allSatisfy(\.isEmpty) && c[11] == "100"
+      let automationOnly = c.count == 12 && c[3].hasPrefix("01") && c[5...7].allSatisfy(\.isEmpty) &&
+        c[9].isEmpty && c[10].isEmpty && c[11] == "000" &&
+        ["--headless", "--remote-debugging-pipe", "--headless --remote-debugging-pipe"].contains(c[8])
       guard identifier(c[5], 64), identifier(c[6], 96), identifier(c[7], 64) || c[7] == "-m",
-            persistenceOnly || !c[5].isEmpty || !c[6].isEmpty || !c[7].isEmpty, c[8].utf8.count < 128,
+            persistenceOnly || automationOnly || !c[5].isEmpty || !c[6].isEmpty || !c[7].isEmpty, c[8].utf8.count < 128,
             c[8].isEmpty || flags.allSatisfy({ $0.hasPrefix("--") && $0.count > 2 &&
               identifier(String($0.dropFirst(2)), 39) }),
             c[9].isEmpty || JevState.name(c[9]), c[10].isEmpty || JevState.name(c[10]),
