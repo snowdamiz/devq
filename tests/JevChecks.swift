@@ -4,12 +4,13 @@ private final class Fake {
   var saved: String?
   var requests: [JevState] = []
   var failure: JevError?
+  var kind = JevKind.build
   func worker(_ dir: URL) -> JevLearning {
     JevLearning(directory: dir, classify: { state, token in
       precondition(token == "fixture-value")
       self.requests.append(state)
       if let failure = self.failure { throw failure }
-      return JevResult(kind: .build, confidence: state.tool == "other" ? 0.3 : 0.95, tokens: 77)
+      return JevResult(kind: self.kind, confidence: state.tool == "other" ? 0.3 : 0.95, tokens: 77)
     }, readKey: { self.saved! }, saveKey: { self.saved = $0 }, deleteKey: { self.saved = nil })
   }
 }
@@ -247,6 +248,39 @@ struct JevChecks {
     expiring.refresh(t + 86400)
     precondition(Set(expiring.entries.keys) == ["c"])
     print("PASS uncertain and tentative roles expire early while strong matches survive")
+
+    let repeatDir = dir.appendingPathComponent("repeat")
+    try FileManager.default.createDirectory(at: repeatDir, withIntermediateDirectories: false)
+    let repeats = Fake()
+    let firstPass = repeats.worker(repeatDir)
+    _ = await firstPass.connect("fixture-value")
+    repeats.kind = .uncertain
+    func terminalFeed(_ key: String, _ entry: String = "script-runner") throws {
+      let line = "\(key) node dependency-script agent agent-terminal standalone leaf other \(entry)"
+      try Data(line.utf8).write(to: repeatDir.appendingPathComponent("jev-inbox-v3"), options: .atomic)
+    }
+    try terminalFeed("0000000000000111")
+    let firstReview = await firstPass.tick(now: t)
+    precondition(firstReview.calls == 2 && firstReview.uncertain == 1)
+    precondition(repeats.requests.last?.launch == "agent-terminal")
+    let nextSession = repeats.worker(repeatDir)
+    _ = await nextSession.start()
+    try terminalFeed("0000000000000222")
+    let reuse = await nextSession.tick(now: t + 200)
+    precondition(reuse.calls == firstReview.calls && reuse.tokens == firstReview.tokens && reuse.uncertain == 2)
+    let emptyRoles = try String(contentsOf: repeatDir.appendingPathComponent("jev-roles-v3"))
+    precondition(emptyRoles.isEmpty)
+    repeats.kind = .worker
+    try terminalFeed("0000000000000333", "test-runner")
+    let distinct = await nextSession.tick(now: t + 201)
+    precondition(distinct.calls == 3 && distinct.development == 1)
+    try terminalFeed("0000000000000444", "test-runner")
+    let confirmed = await nextSession.tick(now: t + 202)
+    precondition(confirmed.calls == 4 && confirmed.development == 2)
+    try terminalFeed("0000000000000222")
+    let expired = await nextSession.tick(now: t + 6 * 3600)
+    precondition(expired.calls == 5 && expired.uncertain == 0 && expired.development == 3)
+    print("PASS identical uncertain labels share one call until original expiry while new roles stay independent")
 
     let full = dir.appendingPathComponent("full")
     try FileManager.default.createDirectory(at: full, withIntermediateDirectories: false)

@@ -45,6 +45,12 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-agents-") as tmp:
         result = command(*args)
         assert 'devq' in result.stdout and not result.stderr
     assert command("run", "--", "/bin/echo", "--help").stdout == "--help\n"
+    forwarded = dict(d="build output", state="ready", id="task", domain="host", plist="config")
+    env.update(forwarded)
+    assert command("run", "--", "/bin/sh", "-c", 'echo "$d/$state/$id/$domain/$plist"').stdout == "/".join(forwarded.values()) + "\n"
+    for name in forwarded:
+        env.pop(name)
+    print("PASS wrapper leaves exported command variables intact", flush=True)
     command("run", "--bogus", code=2)
     command("run", "--", "no-such-devq-command", code=127)
     print("PASS CLI discovery, option boundaries and command exit codes", flush=True)

@@ -101,6 +101,7 @@ static const char *parent_label(const char *n) {
   return "other";
 }
 static const char *launch_label(const Job *j) {
+  if (j->terminalParent) return j->sessionLeader ? "agent-terminal" : "wrapper";
   if (j->launchScope == INDIRECT) return "indirect";
   if (j->launchScope == REVIEW) return "service";
   const char *label = "runner";

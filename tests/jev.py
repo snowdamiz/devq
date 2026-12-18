@@ -1,5 +1,6 @@
 """Exercise the controller side with real processes and no credentials or network."""
 from pathlib import Path
+import json
 import shutil
 import subprocess as sp
 import tempfile
@@ -159,3 +160,68 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
             daemon.wait(timeout=5)
         for p in reversed(processes):
             stop_fixture(p)
+
+
+with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
+    state = Path(tmp).resolve()
+    inbox = state / "jev-inbox-v3"
+    (state / "jev-enabled").touch()
+    (state / "jev-apply-v3").touch()
+    (state / "profiles").write_text("node 300 1\nbun 300 1\n")
+    (state / "meter").write_text("2 0 1 4 .65")
+    for name in ("node", "bun", "devq-agent", "terminal-host"):
+        shutil.copy2(root / "build/worker", state / name)
+    parents = []
+
+    def terminal(*args, parent="devq-agent", exe="node"):
+        p = sp.Popen([state / parent, "agent-pty", state / exe, *args], cwd=state,
+                     stdin=sp.PIPE, stdout=sp.PIPE, start_new_session=True)
+        parents.append(p)
+        return int(p.stdout.readline())
+
+    script = ("node_modules/.bin/vite-node", "--config", "private.mjs", "private.ts")
+    daemon = None
+    try:
+        prior = terminal(*script)
+        daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
+        wait(lambda: "Jev mode apply" in status())
+        excluded = [terminal(*script, parent="terminal-host"), terminal(), terminal("--interactive"),
+                    terminal(*script, "--watch"), terminal(*script, "--inspect"),
+                    terminal("test", "--hot", exe="bun"), terminal("server.js")]
+        worker = terminal(*script)
+        test = terminal("test", "private.test.ts", exe="bun")
+        wait(lambda: all(f"{pid}  waiting" in status() for pid in (worker, test)))
+        client = [root / "build/devqd-lab", "client", state]
+        wrapper = terminal(*client[1:], "run", "--", state / "node", *script, "--only=suite", exe=client[0])
+        wait(lambda: "Waiting 3 " in status() and all(f"{pid}  waiting" in status() for pid in (worker, test)))
+        def notices():
+            return json.loads(sp.check_output([*client, "why", "--json", str(wrapper)], cwd=state))
+        wait(lambda: notices()["state"] == "waiting")
+        notice = notices()["workers"][0]
+        wrapped = notice["pid"]
+        assert wrapped != wrapper and notice["position"] == 3 and notice["reason"] == "earlier worker ahead", notice
+        assert f"{wrapped}  waiting" in status()
+        print("PASS a dedicated DevQ terminal wrapper reports its queued child without a Jev request")
+        wait(lambda: len(lines()) == 1)
+        assert lines()[0].split()[1:] == [
+            "node", "dependency-script", "agent", "agent-terminal", "standalone",
+            "leaf", "other", "script-runner"]
+        assert f"{prior}  accounted" in status() and "Waiting 3 " in status()
+        assert all(f"{pid}  " not in status() for pid in excluded)
+        for pid in excluded + [prior] + [p.pid for p in parents]:
+            row = sp.check_output(["ps", "-p", str(pid), "-o", "state=,nice="], text=True).split()
+            assert "T" not in row[0] and int(row[1]) == 0, (pid, row)
+        print("PASS only fresh dedicated agent batch terminals queue and expose categorical context")
+        (state / "meter.new").write_text("2 0 1 1 .15")
+        (state / "meter.new").replace(state / "meter")
+        wait(lambda: all(f"{pid}  running" in status() for pid in (worker, test, wrapped)))
+        assert "Released 3 " in status()
+        print("PASS terminal workers resume on recovery without stopping their agent sessions")
+    finally:
+        if daemon and daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=5)
+        for p in parents:
+            p.stdin.close()
+        for p in parents:
+            p.wait(timeout=5)

@@ -5,6 +5,7 @@ struct JevBook: Codable {
     let kind: JevKind
     let confidence: Double
     let expires: Int
+    var uncertainInput: String?
     var role: String? {
       guard (0.70...1).contains(confidence) else { return nil }
       switch kind {
@@ -34,7 +35,16 @@ struct JevBook: Codable {
     entries = entries.filter { $0.value.expires > now }
   }
 
-  mutating func record(_ result: JevResult, for ids: [String], live: Set<String>, now: Int) {
+  mutating func record(_ result: JevResult, for ids: [String], live: Set<String>, now: Int,
+                       fingerprint: String? = nil) {
+    let lifetime = result.kind == .uncertain ? 6 * 3600 : result.confidence < 0.85 ? 86400 : 30 * 86400
+    let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + lifetime,
+                      uncertainInput: result.kind == .uncertain ? fingerprint : nil)
+    store(entry, for: ids, live: live)
+    tokens += result.tokens
+  }
+
+  mutating func store(_ entry: Entry, for ids: [String], live: Set<String>) {
     let overflow = entries.count + ids.count - Self.capacity
     var incoming = ids
     if overflow > 0 {
@@ -48,10 +58,7 @@ struct JevBook: Codable {
       let oldest = idle.sorted { $0.value.expires < $1.value.expires }
       for entry in oldest.prefix(overflow) { entries.removeValue(forKey: entry.key) }
     }
-    let lifetime = result.kind == .uncertain ? 6 * 3600 : result.confidence < 0.85 ? 86400 : 30 * 86400
-    let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + lifetime)
     for id in incoming.prefix(max(0, Self.capacity - entries.count)) { entries[id] = entry }
-    tokens += result.tokens
   }
 
   var roles: String {
@@ -261,10 +268,6 @@ actor JevLearning {
     book.refresh(now)
     let recent = ingest()
     guard !busy, now >= retry else { return snapshot() }
-    guard book.attempts < JevBook.dailyLimit else {
-      status.message = JevError.limit.rawValue
-      return snapshot()
-    }
     if !order.isEmpty && recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
        recent.isSuperset(of: book.entries.keys) {
       status.message = "All cache slots are in use"
@@ -286,9 +289,22 @@ actor JevLearning {
     busy = true
     defer { busy = false }
     do {
-      try chargeAttempt()
-      let result = try await classify(state, key)
-      guard generation == current, exists("enabled") else { return snapshot() }
+      // Separate projects can send the same eight labels. Only a non-decision
+      // can be reused across ticks. Copy its original expiry without renewal.
+      let fingerprint = state.fingerprint
+      let uncertain = book.entries.values.first {
+        $0.kind == .uncertain && $0.uncertainInput == fingerprint
+      }
+      var answer: JevResult?
+      if uncertain == nil {
+        guard book.attempts < JevBook.dailyLimit else {
+          status.message = JevError.limit.rawValue
+          return snapshot()
+        }
+        try chargeAttempt()
+        answer = try await classify(state, key)
+        guard generation == current, exists("enabled") else { return snapshot() }
+      }
       // Another poll may have updated a sample while the network was busy.
       let matches = group.filter { pending[$0] == state }
       // The current feed can change while Jev answers, even between ticks.
@@ -296,7 +312,11 @@ actor JevLearning {
       if book.entries.count + matches.count > JevBook.capacity, let latest = readInbox() {
         live = Set(latest.map { $0.0 })
       }
-      book.record(result, for: matches, live: live, now: now)
+      if let uncertain {
+        book.store(uncertain, for: matches, live: live)
+      } else if let answer {
+        book.record(answer, for: matches, live: live, now: now, fingerprint: fingerprint)
+      }
       for match in matches { pending.removeValue(forKey: match) }
       order.removeAll { pending[$0] == nil }
       liveTurns = recentID == nil ? 0 : (liveTurns + 1) % 4

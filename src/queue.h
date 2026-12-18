@@ -105,9 +105,17 @@ static bool recover(void) {
   nj = 0;
   return true;
 }
+static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
+  if (!j->terminalParent) return !(b->pbi_flags & PROC_FLAG_CONTROLT);
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  Job current = *j;
+  return j->terminalDevice == b->e_tdev && agent_terminal(b) == j->terminalParent &&
+         j->key && proc_pidpath(j->pid, path, sizeof(path)) > 0 &&
+         identify(&current, path, false) && current.image == j->image && current.key == j->key;
+}
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
   return !dry && !j->guarded && !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
-         !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_CONTROLT | PROC_FLAG_INEXIT)) &&
+         !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) && terminal_target(j, b) &&
          b->pbi_ppid == (unsigned)j->ppid &&
          (j->ppid > 1 || (j->detachedTest && j->ppid == 1 && (b->pbi_flags & PROC_FLAG_SLEADER)));
 }
@@ -185,6 +193,13 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   bool app = HAS(path, ".app/Contents/MacOS/") || HAS(path, ".app/Contents/Frameworks/");
   if (old && (old->birth != birthof(b) || old->image != tag(path, strlen(path))))
     old = NULL;
+  if (b->pbi_flags & PROC_FLAG_CONTROLT) {
+    j->terminalParent = agent_terminal(b);
+    j->terminalDevice = b->e_tdev;
+    if (!j->terminalParent) return false;
+  }
+  if (old && (old->terminalParent != j->terminalParent ||
+              old->terminalDevice != j->terminalDevice)) return false;
   bool orphan = b->pbi_ppid == 1;
   bool session = (b->pbi_flags & PROC_FLAG_SLEADER) != 0;
   if (old) {
@@ -217,7 +232,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (app || HAS(path, "/claude/versions/") || HAS(path, "/desktop-resources/") ||
         b->pbi_status == SSTOP || !b->pbi_ppid || (orphan && (!session || !test_image(name))))
       return false;
-    enum Scope s = orphan ? BATCH : scope(pid);
+    enum Scope s = (orphan || j->terminalParent) ? BATCH : scope(pid);
 #ifdef LAB
     if (p->kp_eproc.e_ppid == getppid())
       s = BATCH;
@@ -339,11 +354,15 @@ static void collect(void) {
     if (!old && (protected_name(p->kp_proc.p_comm) ||
                  (p->kp_eproc.e_ppid <= 1 && !test_image(p->kp_proc.p_comm))))
       continue;
-    if (p->kp_proc.p_flag & (P_TRACED | P_CONTROLT))
+    bool terminal = p->kp_proc.p_flag & P_CONTROLT;
+    if ((p->kp_proc.p_flag & P_TRACED) ||
+        (terminal && !(p->kp_eproc.e_flag & EPROC_SLEADER) &&
+         p->kp_eproc.e_ppid != p->kp_eproc.e_pgid))
       continue;
     struct proc_bsdinfo b;
     if (!info(pid, &b) ||
-        (b.pbi_flags & (PROC_FLAG_CONTROLT | PROC_FLAG_TRACED | PROC_FLAG_INEXIT)))
+        terminal != !!(b.pbi_flags & PROC_FLAG_CONTROLT) ||
+        (b.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)))
       continue;
     if (b.pbi_status == SSTOP && (!old || !old->held))
       continue;
@@ -545,6 +564,27 @@ static double worker_spacing(Job *j, Meter m, bool fits) {
     return fmax(OBSERVE / 2, small_spacing(m, m.pace));
   return m.pace;
 }
+/* A persistent backlog with idle cores at fair heat can spend less time
+   observing each start. Require a continuous window of healthy samples.
+   A large start, a probe or a gap in measurement restarts the window. */
+static double spareSince, spareSample;
+static void track_headroom(Meter m, int waiting, bool probing) {
+  if (waiting < 2 || probing || m.manual || m.power.thermal != FAIR ||
+      m.power.lidSleep || m.level != 0 || m.pressure != 1 || m.cpu >= .75 ||
+      m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
+      m.lag >= cfg.goodLag || m.load >= cfg.lowLoad) {
+    spareSince = 0;
+  } else if (!spareSince || now <= spareSample || now - spareSample >= OBSERVE / 2) {
+    spareSince = now;
+  }
+  spareSample = now;
+}
+static bool can_accelerate(Job *j, Meter m, double charge) {
+  return spareSince && spareSample == now && now - spareSince >= OBSERVE &&
+         (j->held || (j->launch && j->position)) && !j->pending &&
+         charge <= m.budget * .75 && reserve(j) <= ramMiB / 16 &&
+         m.cache >= cfg.cache + 2 * reserve(j);
+}
 static enum Delay capacity(Meter m, double used, double cost, double cpu, double demand,
                            bool empty, Job *j) {
   double restore = wake_cost(j, m);
@@ -556,7 +596,12 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
     used -= credit;
     m.pace = fmax(m.pace, observation_spacing(m));
   }
+  bool accelerate = fits && can_accelerate(j, m, used + cost);
   m.pace = worker_spacing(j, m, fits);
+  if (accelerate) {
+    double ramp = clamp((m.cpu - .45) / .30);
+    m.pace = fmin(m.pace, .4 + (OBSERVE - .4) * ramp);
+  }
   if (parentCredit > 0 && used + cost <= m.budget && used + cost + parentCredit > m.budget &&
       !fits)
     m.pace = fmax(m.pace, OBSERVE / 2);
@@ -568,10 +613,14 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
 static double backlog_spacing(Meter m) {
   return m.cpu >= .95 ? OBSERVE : .2;
 }
+static double launch_gap(const Job *j, Meter m) {
+  return m.power.thermal == FAIR && j->position && j->spacing > 0
+             ? fmin(OBSERVE, j->spacing) : OBSERVE;
+}
 static enum Delay pace_waiter(const Job *j, Meter m, enum Delay delay) {
   if (delay != READY)
     return delay;
-  if (j->launch && now - lastLaunch < OBSERVE)
+  if (j->launch && now - lastLaunch < launch_gap(j, m))
     return PACE;
   if ((j->held || j->position) && now - lastAdmission < backlog_spacing(m))
     return PACE;
@@ -733,6 +782,7 @@ static void schedule(Meter m) {
     if (!launches[i].ticket)
       launches[i].ticket = ++nextTicket;
   qsort(line, candidates, sizeof(*line), by_ticket);
+  track_headroom(m, candidates, runningProbe);
   nWaiting = 0;
   for (int i = 0; i < candidates; i++) {
     Job *j = line[i];
@@ -823,6 +873,8 @@ static void schedule(Meter m) {
       adjustedHints++;
     }
     room = 0;
+    if (probe || adjusted || safety || fill || reserve(j) > ramMiB / 16)
+      spareSince = 0;
     if (!small)
       observeUntil = now + OBSERVE;
     j->active = true;

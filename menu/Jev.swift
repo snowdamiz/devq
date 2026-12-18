@@ -6,6 +6,12 @@ import CryptoKit
 struct JevState: Encodable, Equatable {
   let tool, operation, parent, launch, origin, behavior, ancestor, entry: String
 
+  // Only validated fixed labels contribute. This is local and never encoded.
+  var fingerprint: String {
+    let labels = [tool, operation, parent, launch, origin, behavior, ancestor, entry]
+    return Data(SHA256.hash(data: Data(labels.joined(separator: " ").utf8))).base64EncodedString()
+  }
+
   var needsReview: Bool { launch == "indirect" || launch == "service" }
   static let parents = ["agent", "shell", "wrapper", "builder", "runtime", "other"]
   static let entries = ["unknown", "test-runner", "type-checker", "language-service", "code-quality",
@@ -23,7 +29,7 @@ struct JevState: Encodable, Equatable {
   var valid: Bool {
     Self.tools.contains(tool) && Self.operations.contains(operation) &&
       Self.parents.contains(parent) && Self.parents.contains(ancestor) && Self.entries.contains(entry) &&
-      ["agent", "shell", "indirect", "service", "runner"].contains(launch) &&
+      ["agent", "agent-terminal", "shell", "indirect", "service", "runner"].contains(launch) &&
       ["project", "toolchain", "package", "standalone"].contains(origin) &&
       ["leaf", "children", "network"].contains(behavior)
   }

@@ -8,8 +8,24 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdint.h>
+#include <util.h>
 
 int main(int argc, char **argv) {
+  if (argc >= 3 && !strcmp(argv[1], "agent-pty")) {
+    int master, status;
+    pid_t child = forkpty(&master, NULL, NULL, NULL);
+    if (child < 0) return 6;
+    if (!child) {
+      execv(argv[2], argv + 2);
+      _exit(7);
+    }
+    printf("%d\n", child);
+    fflush(stdout);
+    getchar(); // Parent owns and reaps the separate session, even on driver EOF.
+    kill(-child, SIGKILL); // Include a wrapped worker in this fixture session.
+    close(master);
+    return waitpid(child, &status, 0) == child ? 0 : 8;
+  }
   if (argc >= 4 && !strcmp(argv[1], "test") && !strcmp(argv[3], "deadline")) {
     if (getchar() != 'g')
       return 1;

@@ -2,6 +2,63 @@
 #include "../src/devq.c"
 #include <assert.h>
 
+static void test_headroom(void) {
+  // Replay the underfilled Mac sample with a waiting 2 GiB job.
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  Meter m = {.load = 15.94, .swap = .04, .lag = 3.53, .cpu = .3638,
+             .pressure = 1, .cache = 17211, .budget = 37242, .power.thermal = FAIR};
+  now = 1000;
+  double until = 0;
+  apply_power(&m, &until);
+  Job head = {.held = true, .position = 1, .estimateMem = 2082};
+  for (int i = 0; i < 7; i++) {
+    now += .25;
+    lastAdmission = now - .5;
+    observeUntil = lastAdmission + OBSERVE;
+    track_headroom(m, 21, false);
+    assert(capacity(m, 6663, 2082, 1, 1, false, &head) == (i == 6 ? READY : PACE));
+  }
+  assert(head.spacing == .4);
+  Job launch = {.launch = true, .position = 1, .estimateMem = 768};
+  lastLaunch = lastAdmission;
+  assert(capacity(m, 6663, 768, 1, 1, false, &launch) == READY);
+  assert(pace_waiter(&launch, m, READY) == READY);
+  assert(pace_waiter(&launch, m, FIFO) == FIFO);
+  launch.position = 0;
+  assert(capacity(m, 6663, 768, 1, 1, false, &launch) == PACE);
+  assert(capacity(m, 28000, 2082, 1, 1, false, &head) == PACE);
+  assert(capacity(m, 36000, 2082, 1, 1, false, &head) == MEMORY);
+  head.estimateMem = 4096;
+  assert(capacity(m, 6663, 4096, 1, 1, false, &head) == PACE);
+  head.estimateMem = 2082;
+  lastAdmission = now;
+  assert(capacity(m, 6663, 2082, 1, 1, false, &head) == PACE);
+  for (int i = 0; i < 14; i++) {
+    Meter v = m;
+    spareSince = now - 2;
+    spareSample = now - .25;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.pressure = 2; break;
+    case 2: v.power.thermal = SERIOUS; break;
+    case 3: v.power.lidSleep = true; break;
+    case 4: v.level = .1; break;
+    case 5: v.load = cfg.lowLoad; break;
+    case 6: v.swap = cfg.lowSwap / 2; break;
+    case 7: v.cpu = .75; break;
+    case 8: v.lag = cfg.goodLag; break;
+    case 9: v.cache = cfg.cache - 1; break;
+    case 10: spareSample = now - 3; break;
+    case 11: v.cache = cfg.cache + 2100; break;
+    }
+    track_headroom(v, i == 12 ? 1 : 21, i == 13);
+    assert(!can_accelerate(&head, v, 8745));
+  }
+  puts("PASS sustained headroom speeds queued workers and launches with immediate safety fallback");
+}
+
 static void test_host(double n, double mem) {
   cores = n;
   ramMiB = mem;
@@ -773,6 +830,16 @@ static void test_roles(void) {
   assert(EQ(entry_label("node_modules/tinypool/dist/entry.js"), "worker-pool"));
   assert(EQ(entry_label("/private/node_modules/typescript/lib/tsserver.js"), "language-service"));
   assert(EQ(entry_label("private-file.js"), "unknown"));
+  char *preload[] = {"node", "--import", "/private/loader.mjs", "node_modules/.bin/vitest"};
+  assert(!runtime_path(3, preload));
+  assert(EQ(entry_label(runtime_path(4, preload)), "test-runner"));
+  char *cmd[] = {"node", "node_modules/.bin/vite-node", "--config", "private.mjs", "work.ts", "--only=one"};
+  assert(terminal_batch("node", 6, cmd));
+  assert(!terminal_batch("node", 4, cmd));
+  cmd[5] = "--watch";
+  assert(!terminal_batch("node", 6, cmd));
+  cmd[4] = "server.ts";
+  assert(!terminal_batch("node", 5, cmd));
   script[2] = "scripts/private.ts";
   assert(EQ(operation(3, script), "project-script"));
   script[1] = "--token";
@@ -889,6 +956,7 @@ int main(void) {
   test_recovery();
   test_backfill();
   test_stalled_queue();
+  test_headroom();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

@@ -62,6 +62,28 @@ static bool sponsor(const char *n) {
             "cursor-agent", "codex-cli", "aider", "amp", "goose", "grok", "devq-agent",
             "claude-code", "agent", "codex-app-server");
 }
+/* A shell foreground job can own a process group without owning the
+   terminal session. Require both, plus a direct headless agent parent. */
+static uint64_t agent_terminal(const struct proc_bsdinfo *b) {
+  struct proc_bsdinfo leader = *b, parent;
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  if (!(b->pbi_flags & PROC_FLAG_CONTROLT) || b->e_tpgid != b->pbi_pgid) return 0;
+  if (!(b->pbi_flags & PROC_FLAG_SLEADER)) {
+    // Only our own run wrapper can stand between the agent and its job.
+    char self[PROC_PIDPATHINFO_MAXSIZE];
+    if (b->pbi_ppid != b->pbi_pgid || !info(b->pbi_ppid, &leader) ||
+        !(leader.pbi_flags & PROC_FLAG_SLEADER) || !(leader.pbi_flags & PROC_FLAG_CONTROLT) ||
+        (leader.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
+        leader.e_tdev != b->e_tdev || leader.e_tpgid != b->e_tpgid ||
+        proc_pidpath(leader.pbi_pid, path, sizeof(path)) <= 0 ||
+        proc_pidpath(getpid(), self, sizeof(self)) <= 0 || !EQ(path, self)) return 0;
+  }
+  if (leader.pbi_pgid != leader.pbi_pid || !info(leader.pbi_ppid, &parent) ||
+      (parent.pbi_flags & (PROC_FLAG_CONTROLT | PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
+      proc_pidpath(leader.pbi_ppid, path, sizeof(path)) <= 0 || !sponsor(base(path)))
+    return 0;
+  return birthof(&parent);
+}
 static bool protected_name(const char *s) {
   return shell(s) || sponsor(s) ||
          IS(s, "devqd", "devqd-lab", "launchd", "ssh", "sshd", "sudo", "login", "su", "tmux",
@@ -224,13 +246,53 @@ static const char *runtime_path(int ac, char **av) {
   if (ac < 2 || !IS(base(av[0]), "node", "bun", "bun.native", "python", "python3",
                     "ruby", "deno", "tsx")) return NULL;
   int i = EQ(av[1], "run") ? 2 : 1;
-  while (i < ac && IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u"))
-    i++;
+  while (i < ac) {
+    if (IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u")) i++;
+    else if (EQ(base(av[0]), "node") && IS(av[i], "--import", "--require", "-r", "--loader") &&
+             i + 1 < ac && av[i + 1][0] != '-') i += 2;
+    else break;
+  }
   return i < ac && av[i][0] != '-' ? av[i] : NULL;
+}
+static bool script_runner(const char *path) {
+  if (!path) return false;
+  const char *dir = !strncmp(path, "node_modules/", 13) ? path : strstr(path, "/node_modules/");
+  if (!dir) return false;
+  const char *name = base(path);
+  return IS(name, "vite-node", "vite-node.mjs", "tsx", "ts-node") ||
+         HAS(path, "node_modules/tsx/") || HAS(path, "node_modules/ts-node/") ||
+         HAS(path, "node_modules/vite-node/");
+}
+/* Narrower than headless discovery. A generic interpreter or a runner
+   without an explicit script can open a prompt on the terminal. */
+static bool terminal_batch(const char *exe, int ac, char **av) {
+  if (ac < 2 || interactive_args(ac, av)) return false;
+  if (test_command(exe, ac, av)) {
+    for (int i = 2; i < ac; i++)
+      if (av[i][0] == '-') return false;
+    return true;
+  }
+  if (!EQ(exe, "node") || !EQ(base(av[0]), "node") || !script_runner(av[1]) ||
+      !IS(base(av[1]), "vite-node", "vite-node.mjs", "tsx", "ts-node")) return false;
+  if (EQ(av[ac - 1], "--only") || !strncmp(av[ac - 1], "--only=", 7)) ac--;
+  int i = 2;
+  if (i + 1 < ac && EQ(av[i], "--config") && av[i + 1][0] != '-') i += 2;
+  if (i + 1 != ac || av[i][0] == '-') return false;
+  const char *file = base(av[i]), *ext = strrchr(file, '.');
+  return ext && IS(ext, ".ts", ".js", ".cjs", ".mjs", ".mts", ".tsx") &&
+         !IS(file, "server.js", "server.mjs", "server.ts", "agent.js", "agent.mjs") &&
+         !HAS(file, "watch.") && !HAS(file, "repl.");
 }
 static const char *entry_label(const char *path) {
   if (!path) return "unknown";
   const char *name = base(path);
+  if (HAS(path, "node_modules/.bin/")) {
+    if (IS(name, "vitest", "jest", "mocha", "ava")) return "test-runner";
+    if (IS(name, "tsc", "tsgo")) return "type-checker";
+    if (IS(name, "eslint", "prettier", "biome")) return "code-quality";
+    if (IS(name, "vite", "webpack", "esbuild", "rollup")) return "bundler";
+    if (IS(name, "playwright", "puppeteer")) return "browser-tool";
+  }
   if (HAS(path, "node_modules/vitest/") || HAS(path, "node_modules/jest/") ||
       HAS(path, "node_modules/@jest/") || HAS(path, "/site-packages/pytest/")) return "test-runner";
   if (HAS(path, "node_modules/typescript/") || HAS(path, "node_modules/tsgo/"))
@@ -242,7 +304,7 @@ static const char *entry_label(const char *path) {
       HAS(path, "node_modules/jest-worker/")) return "worker-pool";
   if (HAS(path, "node_modules/playwright") || HAS(path, "node_modules/puppeteer"))
     return "browser-tool";
-  if (HAS(path, "node_modules/tsx/") || HAS(path, "node_modules/ts-node/")) return "script-runner";
+  if (script_runner(path)) return "script-runner";
   if (HAS(path, "/bin/") || !strncmp(path, "bin/", 4)) return "command";
   if (HAS(path, "/dist/") || HAS(path, "/out/")) return "compiled-script";
   if (HAS(path, "/tests/") || !strncmp(path, "tests/", 6)) return "test-suite";
@@ -307,6 +369,8 @@ static bool identify(Job *j, const char *path, bool browser) {
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
+  if (j->terminalParent)
+    ok = ok && complete && terminal_batch(j->exe, ac, av);
   j->testRunner = test_command(j->exe, ac, av);
   j->detachedTest = complete && j->testRunner;
   if (EQ(j->exe, "git")) {

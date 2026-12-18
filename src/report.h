@@ -160,8 +160,8 @@ static void status(FILE *out, Meter m) {
   if (pacedHead) {
     Job *head = line[0];
     spacing = head->spacing;
-    if (head->launch && now - lastLaunch < OBSERVE)
-      spacing = fmax(spacing, OBSERVE);
+    if (head->launch && now - lastLaunch < launch_gap(head, m))
+      spacing = fmax(spacing, launch_gap(head, m));
     else
       spacing = fmax(spacing, backlog_spacing(m));
   }

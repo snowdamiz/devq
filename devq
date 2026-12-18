@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+# Dispatch before assigning any shell variables that a caller may export.
+case "${1:-}" in
+  why|run|wait) exec "$HOME/.local/share/devq/devqd" client "$HOME/.local/state/devq" "$@" ;;
+esac
 d="$HOME/.local/share/devq"
 state="$HOME/.local/state/devq"
 id="local.devq.agent"
@@ -22,7 +26,6 @@ HELP
     exit 0 ;;
 esac
 case "${1:-}" in
-  why|run|wait) exec "$d/devqd" client "$state" "$@" ;;
   agents) exec /usr/bin/python3 "$d/agents.py" "${2:-status}" ;;
 esac
 cd "$state"
