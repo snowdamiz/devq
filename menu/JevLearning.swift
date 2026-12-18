@@ -62,7 +62,8 @@ struct JevBook: Codable {
 
   var roles: String {
     entries.compactMap { id, e in
-      guard let kind = e.role, id.count == 16, id.allSatisfy(\.isHexDigit) else { return nil }
+      guard id.count == 16, id.allSatisfy(\.isHexDigit) else { return nil }
+      let kind = e.role ?? "u"
       return "\(id) \(kind) \(Int(e.confidence * 1000)) \(e.expires)\n"
     }.joined()
   }
@@ -110,44 +111,44 @@ actor JevLearning {
   }
   private func loadBook(_ now: Int) throws {
     struct Usage: Decodable { let day, attempts, tokens: Int; let revision: String? }
-    let source = ["purpose-v3.json", "purpose-v2.json", "v1.json"].first(where: exists)
+    let source = ["purpose-v4.json", "purpose-v3.json", "purpose-v2.json", "v1.json"].first(where: exists)
     if let source {
       let data = try Data(contentsOf: file(source))
       let usage = try JSONDecoder().decode(Usage.self, from: data)
-      if source == "purpose-v3.json", usage.revision == JevAPI.revision {
+      if source == "purpose-v4.json", usage.revision == JevAPI.revision {
         book = try JSONDecoder().decode(JevBook.self, from: data)
       } else {
         // Retain daily usage. Only reclassify a pattern when it recurs.
-        try remove("apply-v3")
-        try remove("roles-v3")
+        try remove("apply-v4")
+        try remove("roles-v4")
         book = JevBook(day: usage.day, attempts: usage.attempts, tokens: usage.tokens)
       }
     } else {
-      try remove("apply-v3")
+      try remove("apply-v4")
     }
     book.refresh(now)
     try saveBook()
-    for legacy in ["v1.json", "hints", "inbox", "purpose-v2.json", "roles", "apply-v2", "purpose-inbox"] {
+    for legacy in ["purpose-v3.json", "inbox-v3", "roles-v3", "apply-v3", "enabled", "v1.json", "hints", "inbox", "purpose-v2.json", "roles", "apply-v2", "purpose-inbox"] {
       try remove(legacy)
     }
   }
   private func publishRoles() throws {
-    try Data(book.roles.utf8).write(to: file("roles-v3"), options: .atomic)
+    try Data(book.roles.utf8).write(to: file("roles-v4"), options: .atomic)
   }
   private func saveBook() throws {
-    try JSONEncoder().encode(book).write(to: file("purpose-v3.json"), options: .atomic)
+    try JSONEncoder().encode(book).write(to: file("purpose-v4.json"), options: .atomic)
     try publishRoles()
   }
   private func recordAttempt() throws {
     book.attempts += 1
     do {
-      try JSONEncoder().encode(book).write(to: file("purpose-v3.json"), options: .atomic)
+      try JSONEncoder().encode(book).write(to: file("purpose-v4.json"), options: .atomic)
     } catch { throw JevError.storage }
   }
   private func snapshot() -> JevStatus {
     status.known = book.entries.count
     status.pending = pending.count
-    status.applying = status.enabled && exists("apply-v3")
+    status.applying = status.enabled && exists("apply-v4")
     status.development = 0
     status.protected = 0
     status.uncertain = 0
@@ -166,12 +167,15 @@ actor JevLearning {
   }
 
   func start() -> JevStatus {
-    guard exists("enabled") else { return status }
+    guard exists("enabled-v4") else {
+      if exists("enabled") { status.message = "Verify to enable process names" }
+      return status
+    }
     status.enabled = true
     do {
       try loadBook(Int(Date().timeIntervalSince1970))
       key = try readKey()
-      status.message = "Watching for unfamiliar processes"
+      status.message = "Watching all processes"
     } catch {
       status.message = ((error as? JevError) ?? .storage).rawValue
     }
@@ -188,13 +192,13 @@ actor JevLearning {
       try recordAttempt()
       let result = try await classify(JevAPI.probe, value)
       try Task.checkCancellation()
-      try remove("inbox-v3")
-      try remove("apply-v3")
+      try remove("inbox-v4")
+      try remove("apply-v4")
       try saveKey(value)
       do {
         book.tokens += result.tokens
         try saveBook()
-        try Data().write(to: file("enabled"), options: .atomic)
+        try Data().write(to: file("enabled-v4"), options: .atomic)
       } catch {
         try? deleteKey()
         throw JevError.storage
@@ -203,7 +207,7 @@ actor JevLearning {
       retry = 0
       failures = 0
       status.enabled = true
-      status.message = "Watching for unfamiliar processes"
+      status.message = "Watching all processes"
     } catch {
       status.message = ((error as? JevError) ?? .unavailable).rawValue
     }
@@ -211,12 +215,12 @@ actor JevLearning {
   }
 
   func setApplying(_ value: Bool) -> JevStatus {
-    guard status.enabled, exists("enabled") else { return snapshot() }
+    guard status.enabled, exists("enabled-v4") else { return snapshot() }
     do {
       if value {
-        try Data().write(to: file("apply-v3"), options: .atomic)
+        try Data().write(to: file("apply-v4"), options: .atomic)
       } else {
-        try remove("apply-v3")
+        try remove("apply-v4")
       }
     } catch { status.message = JevError.storage.rawValue }
     return snapshot()
@@ -229,10 +233,14 @@ actor JevLearning {
     pending.removeAll()
     liveTurns = 0
     do {
+      try remove("enabled-v4")
       try remove("enabled")
       try remove("apply-v3")
-      try remove("roles-v3")
       try remove("inbox-v3")
+      try remove("roles-v3")
+      try remove("apply-v4")
+      try remove("roles-v4")
+      try remove("inbox-v4")
       try deleteKey()
       status = JevStatus()
     } catch {
@@ -241,15 +249,17 @@ actor JevLearning {
     return snapshot()
   }
 
-  private func readInbox() -> [(String, JevState)]? {
-    guard let text = try? String(contentsOf: file("inbox-v3"), encoding: .utf8) else { return nil }
+  private func readInbox() -> [(String, JevState, Bool)]? {
+    guard let data = try? Data(contentsOf: file("inbox-v4")) else { return nil }
+    let text = String(decoding: data, as: UTF8.self)
     return text.split(separator: "\n").compactMap(JevState.parse)
   }
 
   // Only entries returned by Jev count as known. Never read DevQ's patterns file.
-  private func ingest() -> Set<String> {
-    var recent = Set<String>()
-    for (id, state) in readInbox() ?? [] {
+  private func ingest() -> (Set<String>, Set<String>) {
+    var recent = Set<String>(), fresh = Set<String>()
+    for (id, state, justStarted) in readInbox() ?? [] {
+      if justStarted { fresh.insert(id) }
       recent.insert(id)
       guard book.entries[id] == nil else { continue }
       if pending[id] == nil {
@@ -258,13 +268,13 @@ actor JevLearning {
       }
       pending[id] = state
     }
-    return recent
+    return (recent, fresh)
   }
 
   func tick(now: Int = Int(Date().timeIntervalSince1970)) async -> JevStatus {
-    guard let key, status.enabled, exists("enabled") else { return status }
+    guard let key, status.enabled, exists("enabled-v4") else { return status }
     book.refresh(now)
-    let recent = ingest()
+    let (recent, fresh) = ingest()
     guard !busy, now >= retry else { return snapshot() }
     if !order.isEmpty && recent.count >= JevBook.capacity && book.entries.count == JevBook.capacity &&
        recent.isSuperset(of: book.entries.keys) {
@@ -273,21 +283,21 @@ actor JevLearning {
     }
     // Prefer the current inbox. Reserve every fourth decision for the oldest
     // pending sample so short jobs still get classified during a sustained burst.
-    let review = order.first { recent.contains($0) && pending[$0]?.needsReview == true }
+    let review = order.first(where: fresh.contains)
     let recentID = liveTurns < 3 ? (review ?? order.first(where: recent.contains)) : nil
     guard let id = recentID ?? order.first, let state = pending[id] else {
       liveTurns = 0
-      status.message = "Watching for unfamiliar processes"
+      status.message = "Watching all processes"
       return snapshot()
     }
-    // Only the eight labels in JevState are sent. Keep independent cache keys
+    // Only names and structural facts are sent. Keep independent cache keys
     // even when multiple pending patterns would send the exact same request.
     let group = order.filter { pending[$0] == state }
     let current = generation
     busy = true
     defer { busy = false }
     do {
-      // Separate projects can send the same eight labels. Only a non-decision
+      // Separate projects can send identical inputs. Only a non-decision
       // can be reused across ticks. Copy its original expiry without renewal.
       let fingerprint = state.fingerprint
       let uncertain = book.entries.values.first {
@@ -297,7 +307,7 @@ actor JevLearning {
       if uncertain == nil {
         try recordAttempt()
         answer = try await classify(state, key)
-        guard generation == current, exists("enabled") else { return snapshot() }
+        guard generation == current, exists("enabled-v4") else { return snapshot() }
       }
       // Another poll may have updated a sample while the network was busy.
       let matches = group.filter { pending[$0] == state }
@@ -316,7 +326,7 @@ actor JevLearning {
       liveTurns = recentID == nil ? 0 : (liveTurns + 1) % 4
       try saveBook()
       failures = 0
-      status.message = order.isEmpty ? "Watching for unfamiliar processes" : "Classifying processes"
+      status.message = order.isEmpty ? "Watching all processes" : "Classifying processes"
     } catch {
       guard generation == current else { return snapshot() }
       let failure = (error as? JevError) ?? (error is URLError ? .unavailable : .storage)

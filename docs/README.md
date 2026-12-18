@@ -53,33 +53,17 @@ The menu is optional. On an existing DevQ 2 installation, run only `sh menu/inst
 
 DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API key](https://console.typesafe.ai/keys) and choose **Verify and enable**. One synthetic check verifies the key before DevQ saves it in Keychain. TypeSafe [bills for input tokens](https://typesafe.ai/pricing). Review its [retention settings](https://help.typesafe.ai/articles/5974925716) before connecting.
 
-**Observation is the default.** Jev reviews ambiguous background work. It prioritizes unfamiliar launchers outside the normal queue and reserves every fourth request for the oldest pending pattern. Explicit DevQ launches, known batch compilers and tests, interactive terminals, protected apps and system processes stay local.
+**Jev assigns roles. DevQ decides when work can run.** Enabling Jev sends executable and parent basenames to TypeSafe for processes visible on your account, including apps, shells, agents and system helpers. Five flags describe the terminal, app bundle, children, sockets and session leadership. Full paths, arguments, environment values, PIDs, resource readings and local cache keys stay on this Mac. Earlier versions need fresh consent for this expanded input.
 
-**Reading the menu**
+**Live processes** shows how many currently visible processes have answers, including uncertain ones. **Reviewed** counts distinct cached patterns. Matching launches can share one request. Private task fingerprints stay separate locally, although Jev cannot see differences hidden in command arguments. Very short processes can exit between scans.
 
-- **Reviewed** counts cached patterns. Development and protected include tentative guesses. Uncertain means Jev could not pick a role. **Low confidence** counts guesses below 85%.
-- **Suggested now** counts potential changes among patterns seen in the last five seconds. **Since start** counts workers actually paused or excluded from management because of Jev. Hover over **Since start** for cached matches, local agreement, missing evidence, low confidence and new queue eligibility. These counts reset when the controller restarts. They do not measure classification accuracy.
-- **Usage today** shows calls and input tokens since midnight UTC. Calls include key verification, unsuccessful attempts and earlier versions. DevQ has no daily call cap. TypeSafe billing and provider rate limits still apply. Matching pending inputs share a call. If Jev is uncertain, the same eight labels can reuse that answer until its original six-hour expiry. This saves calls across projects without granting any control.
+**Observation is the default.** In Automatic mode, turn on **Apply roles to new jobs** to let only Jev's worker and build answers qualify new processes for suspension. The minimum confidence is 75% for batch launches, 90% for indirect launches and 95% for service launches. DevQ uses the lower of the reported confidence and winning probability. No role can override an interactive session, parent, connection or other local safety check.
 
-**Apply roles to new jobs** uses cached roles in Automatic mode. DevQ uses the lower of model confidence and winning probability. These starting thresholds are conservative settings, pending validation on more workloads.
+New work runs during observation. If no answer arrives within four seconds, it continues running and later answers can guide future launches. Uncertain, low-confidence and protected answers cannot authorize a pause. **Since start** counts actual pauses and protections. The tooltip shows eligible workers and missed review windows. Explicit Git and browser launch requests still use local admission before work starts.
 
-| Decision | Minimum score |
-| --- | --- |
-| Queue an indirect worker with one local signal | 90% |
-| Queue an indirect worker with two or more signals | 75% |
-| Queue a service-launched worker with at least two signals | 95% |
-| Protect a locally recognized browser tool or language service | 70% |
-| Protect another potential session, service or personal app | 85% |
+Off, observation and manual modes use local resource scheduling without assigning roles. Jev requests stop when you quit the menu. Existing answers may apply until expiry. **Disconnect and remove key** disables Jev and removes the key.
 
-Local signals come from the task or tool family, project or toolchain installation and a build parent. Only independent workers without children or open sockets can be paused. DevQ still enforces observation, FIFO, browser checks, thermal and memory limits. Manual mode only observes. A late answer cannot pause an existing job.
-
-Bun and Deno tasks launched with `run` have separate local learning histories. DevQ uses a keyed digest of the task name so a preview server cannot exempt a build in the same folder. If DevQ cannot identify the task after `run`, it skips learning and uses local resource checks.
-
-Only fixed categories for the tool, operation, parent, ancestor, launch, origin, entry point and behavior go to Jev. Commands, paths, unknown names, environment values, IDs and resource readings stay local.
-
-DevQ holds up to 4,096 answers. Uncertain answers expire after six hours, tentative labels after a day and stronger matches after 30 days. Changing the model setting, question or request schema clears old decisions and returns to observation. Patterns are reviewed again when they recur. Daily usage survives upgrades.
-
-Quitting the menu stops requests. Cached roles can still apply until expiry. **Disconnect and remove key** disables their use, removes the key and retains local history and the daily count.
+**Usage today** shows calls and input tokens since midnight UTC. Initial review can make many billable requests. DevQ prioritizes new launches and reserves every fourth decision for the oldest pending pattern. It caches up to 4,096 patterns. Uncertain answers expire after six hours, tentative answers after one day and strong answers after 30 days. Usage survives an upgrade. A new request schema starts a fresh classification cache.
 
 ## Agent awareness
 
@@ -102,9 +86,7 @@ The scheduler publishes a private snapshot of current holds using numeric identi
 
 DevQ checks the current account roughly five times per second. A noninteractive shell, an agent parent, or a headless runner capturing its child's output through a pipe can establish batch work. There is no list of required projects, commands, languages or test frameworks. A weaker match can get lower priority only. DevQ uses worker CPU time and physical footprint to detect expensive jobs. The starting threshold is half a CPU core sustained over a short moving average, or a footprint of 1/64 of physical RAM.
 
-**Agent terminals** require a dedicated foreground session owned by a headless agent. DevQ follows noninteractive shells such as `zsh -c` and its own wrapper. It can queue `tsc --noEmit` checks, finite Bun tests including `--isolate`, and explicit Node scripts launched with vite-node, tsx or ts-node. Interactive shells, watch modes, debuggers and unknown test flags stay outside this path.
-
-DevQ rechecks the foreground group and parent identities before changing a worker’s priority or pausing it. It can count build helpers, workers under package managers, live Git hooks, detached automated browsers, and workers with children or sockets without pausing them. Direct launches can give Jev the fixed category `agent-terminal`. Wrapped launches stay local.
+**Agent terminals** require a dedicated foreground session owned by a headless agent. DevQ checks the foreground group and parent identities again before changing priority or pausing a worker. Interactive sessions, watch modes, Git transfers, running parents and socket owners stay protected. Automated browsers are measured as a group. Jev sees processes before these checks, including commands launched through the DevQ wrapper.
 
 An unfamiliar worker runs for about 1.5 seconds before DevQ can slow it down. A learned or explicitly profiled worker can reserve capacity immediately. DevQ compares birth times with the previous successful scan so a delay in sampling preserves eligibility for new work. When demand fits, work proceeds at lower scheduling priority and can use all available CPU. Under pressure DevQ suspends eligible new leaf processes individually with SIGSTOP. It releases them with SIGCONT as capacity returns. Already admitted work keeps running. A worker that grows expensive later can receive lower priority without being suspended.
 

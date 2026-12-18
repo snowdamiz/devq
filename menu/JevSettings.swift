@@ -131,13 +131,13 @@ struct JevSettings: View {
           Text("Observing only").foregroundStyle(.secondary)
         }
       }
-      if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions,
+      if snapshot.online, let scanned = snapshot.jevScanned, let answered = snapshot.jevAnswered,
          let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
         HStack {
-          Text("Suggested now").foregroundStyle(.secondary)
+          Text("Live processes").foregroundStyle(.secondary)
           Spacer()
-          Text("\(candidates) to queue · \(exclusions) to protect").monospacedDigit()
-        }.help("Recent patterns that would change the queue, subject to local checks.")
+          Text("\(answered) of \(scanned) reviewed").monospacedDigit()
+        }.help("\(snapshot.jevWorkers ?? 0) development workers, \(snapshot.jevUncertain ?? 0) unresolved, \(snapshot.jevOverflow ?? 0) beyond capacity. Includes cached answers.")
         HStack {
           Text("Since start").foregroundStyle(.secondary)
           Spacer()
@@ -151,7 +151,7 @@ struct JevSettings: View {
         Toggle("Apply roles to new jobs", isOn: Binding(
           get: { status.applying }, set: { controller.setApplying($0) }
         )).toggleStyle(.switch).controlSize(.small).labelsHidden()
-      }.help("DevQ checks confidence and local evidence before applying roles in Automatic mode.")
+      }.help("Jev assigns roles. DevQ checks confidence, safety and available resources.")
     }.font(Scale.callout).padding(14).modifier(Surface())
   }
 
@@ -168,8 +168,8 @@ struct JevSettings: View {
 
   private var setup: some View {
     VStack(alignment: .leading, spacing: 12) {
-      heading("Classify unfamiliar processes", "square.stack.3d.up")
-      Text("Jev starts in observation mode. Only process categories go to TypeSafe.")
+      heading("Classify all processes", "square.stack.3d.up")
+      Text("TypeSafe receives executable and parent names and structural details for processes on this account.")
         .font(Scale.callout).foregroundStyle(.secondary)
       Hairline()
       HStack {
@@ -209,7 +209,7 @@ struct JevSettings: View {
         Hairline()
         HStack {
           Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
-            .help("Only fixed categories go to TypeSafe. Commands, paths and resource usage stay on this Mac.")
+            .help("TypeSafe receives process names and structural signals. Paths, commands, PIDs and resource usage stay local.")
             .font(Scale.callout).foregroundStyle(Theme.accent)
           Spacer()
           if status.enabled {

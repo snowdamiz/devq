@@ -97,8 +97,10 @@ int main(int argc, char **argv) {
     }
     errors = 0;
     Meter m = measure(lag);
-    if (!dry)
+    if (!dry) {
       jev_refresh(m);
+      jev_scan();
+    }
     collect();
     if (!dry)
       jev_publish();

@@ -14,6 +14,8 @@ root = Path(__file__).resolve().parents[1]
 def wait(check):
     limit = time.monotonic() + 10
     while not check():
+        if auto_roles:
+            answer_all()
         if time.monotonic() > limit:
             raise AssertionError((check.__code__.co_firstlineno, status()))
         time.sleep(.05)
@@ -27,142 +29,121 @@ def lines():
     return inbox.read_text().splitlines() if inbox.exists() else []
 
 
+auto_roles = False
+
+
+def publish(answers):
+    body = "".join(f"{key} {kind} {score} {int(time.time()) + 600}\n"
+                   for key, (kind, score) in answers.items())
+    (state / "roles.new").write_text(body)
+    (state / "roles.new").replace(state / "jev-roles-v4")
+
+
+def answer_all():
+    # Intentionally tell the controller that even the UI and shells are workers.
+    # The local safety checks must remain effective independently.
+    keys = {line.split("\t")[0]: ("w", 990) for line in lines()}
+    if keys and set(keys) != published:
+        publish(keys)
+        published.clear()
+        published.update(keys)
+
+
 with tempfile.TemporaryDirectory(prefix="devq-sandbox-jev-") as tmp:
     state = Path(tmp).resolve()
-    inbox = state / "jev-inbox-v3"
-    marker = state / "jev-enabled"
-    (state / "profiles").write_text("bun 300 1\n")
+    inbox = state / "jev-inbox-v4"
+    marker = state / "jev-enabled-v4"
+    (state / "profiles").write_text("rustc 100 0.2\nnewtool 100 0.2\nbun 100 0.2\n")
     (state / "meter").write_text("2 0 1 4 .65")
     processes = []
 
     def start(name, *args):
         exe = state / name
         if not exe.exists():
+            exe.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(root / "build/worker", exe)
         p = sp.Popen([exe, *args], cwd=state, start_new_session=True, stdout=sp.PIPE)
         processes.append(p)
         return p
 
+    def keys(name):
+        return {r[0] for r in (l.split("\t") for l in lines()) if r[1] == name}
+
+    daemon = None
     try:
-        prior = start("bun", "test", "--token", "private-value")
-        light = start("private-name", "idle")
+        prior = start("rustc", "--token", "private-value")
+        light = start("newtool", "idle")
+        app = start("Example.app/Contents/MacOS/Private App", "idle")
+        shell = start("bash", "idle")
+        agent = start("devq-agent", "idle")
+        (state / "jev-enabled").touch()
+        (state / "jev-apply-v3").touch()
         daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
-        wait(lambda: f"{prior.pid}  accounted" in status() and "Light 1 " in status())
-        assert not inbox.exists()
+        wait(lambda: f"{prior.pid}  accounted" in status())
+        assert "Jev mode off" in status() and not inbox.exists()
         marker.touch()
-        wrapped = sp.Popen([root / "build/devqd-lab", "client", state, "run", "--", state / "bun",
-                            "run", "scripts/private.ts"], cwd=state, start_new_session=True,
-                           stdout=sp.PIPE, stderr=sp.PIPE)
-        processes.append(wrapped)
-        wait(lambda: "Waiting 1 " in status() and inbox.exists())
-        assert not lines()
-        print("PASS explicit DevQ worker still queues locally and consumes no Jev request")
-        args = ("run", "preview", "--token", "private-value")
-        worker = start("bun", *args)
-        wait(lambda: len(lines()) == 1 and f"{worker.pid}  waiting" in status())
-        text = inbox.read_text()
-        assert " bun run " in text and "standalone leaf" in text and "Jev mode observe" in status()
-        assert all(x not in text for x in ["private", "preview", "token", str(state), "test", "idle"])
-        assert len(text.split()) == 9 and text.split()[-1] == "unknown"
+        wait(lambda: len(lines()) == 5)
+        assert all(keys(n) for n in ["newtool", "Private App", "bash", "devq-agent", "rustc"])
+        assert all(len(l.split("\t")) == 5 for l in lines())
+        wait(lambda: "Jev scanned 5 " in status())
         assert inbox.stat().st_mode & 0o077 == 0
-        print("PASS only ambiguous heavy workers reach the private categorical feed")
-        key = lines()[0].split()[0]
-        (state / "jev-hints").write_text(f"{key} m {int(time.time()) + 600}\n")
-        (state / "jev-roles-v3").write_text(f"{key} s 850 {int(time.time()) + 600}\n")
-        wait(lambda: "Jev exclusions 1" in status())
-        shadow = start("bun", *args)
-        wait(lambda: f"{shadow.pid}  waiting" in status())
-        assert "critical memory pressure" in status() and "jev-ram" not in status()
-        assert "Jev queued 0   Jev protected 0" in status()
-        print("PASS observation mode ignores legacy hints and never changes a queue decision")
-        apply = state / "jev-apply-v3"
-        apply.touch()
+        assert not any(t in inbox.read_text() for t in ("private-value", "--token", str(state)))
+        print("PASS full upstream intake includes existing, light, app, shell, agent and compiler processes")
+        (state / "jev-apply-v4").touch()
         wait(lambda: "Jev mode apply" in status())
-        server = start("bun", *args)
-        wait(lambda: f"{server.pid}  accounted" in status())
-        assert f"{shadow.pid}  waiting" in status() and f"{worker.pid}  waiting" in status()
-        build = start("bun", "test")
-        wait(lambda: f"{build.pid}  waiting" in status())
-        assert "Jev queued 0   Jev protected 1" in status()
-        print("PASS server role protects a repeat launch only, known tests retain their local queue")
-        unrelated = [start("bun", "run", task, *args[2:]) for task in ("build", "lint", "private-custom")]
-        wait(lambda: all(f"{p.pid}  waiting" in status() for p in unrelated))
-        wait(lambda: len(lines()) == 2)
-        assert all(x not in inbox.read_text() for x in ("private", "preview", "token"))
-        assert "Jev protected 1 " in status() and "Jev matches 1 " in status()
-        print("PASS a preview role cannot exempt build, lint or unrelated private package scripts")
-        manual = state / "policy.automatic"
-        manual.touch()
+        known = next(iter(keys("rustc")))
+        answers = {known: ("p", 990), **{k: ("b", 990) for n in ["bash", "devq-agent", "Private App"]
+                                      for k in keys(n)}}
+        publish(answers)
+        wait(lambda: "Jev answered 4 " in status())
+        denied = start("rustc", "--token", "private-value")
+        wait(lambda: "Jev protected 1 " in status())
+        assert "Waiting 0 " in status() and "Jev protected 1 " in status()
+        assert all(f"{p.pid}  " not in status() for p in [app, agent, shell])
+        answers[known] = ("w", 990)
+        publish(answers)
+        wait(lambda: "Jev workers 5 " in status())
+        approved = start("rustc", "--token", "private-value")
+        wait(lambda: f"{approved.pid}  waiting" in status())
+        assert f"{denied.pid}  " not in status() and "Jev queued 1 " in status()
+        assert denied.poll() is None and "T" not in sp.check_output(
+            ["ps", "-p", str(denied.pid), "-o", "stat="], text=True)
+        print("PASS identical compiler launches follow opposite Jev roles without changing existing work")
+
+        late = start("newtool", "later")
+        wait(lambda: "Jev timeouts 1 " in status())
+        for k in keys("newtool"):
+            answers[k] = ("w", 990)
+        publish(answers)
+        wait(lambda: "Jev workers 8 " in status())
+        assert f"{late.pid}  accounted" in status()
+        other = start("newtool", "later")
+        wait(lambda: f"{other.pid}  waiting" in status())
+        print("PASS a missing or late answer cannot stop existing work and a new unfamiliar worker can queue")
+
+        preview = start("bun", "run", "preview")
+        wait(lambda: len(keys("bun")) == 1)
+        answers[next(iter(keys("bun")))] = ("s", 980)
+        publish(answers)
+        wait(lambda: f"{preview.pid}  accounted" in status())
+        tasks = [start("bun", "run", t) for t in ["build", "lint", "private-custom"]]
+        wait(lambda: len(keys("bun")) == 4)
+        for k in keys("bun"):
+            answers.setdefault(k, ("b", 990))
+        publish(answers)
+        wait(lambda: all(f"{task.pid}  waiting" in status() for task in tasks))
+        assert "private-custom" not in inbox.read_text() and "preview" not in inbox.read_text()
+        print("PASS private selectors stay local and each task uses its own returned Jev decision")
+        (state / "policy.automatic").touch()
         wait(lambda: "Jev mode observe" in status())
-        manual_worker = start("bun", *args)
-        wait(lambda: f"{manual_worker.pid}  waiting" in status())
-        print("PASS manual mode suppresses role application even when enabled")
+        manual = start("rustc", "--token", "private-value")
+        wait(lambda: f"{manual.pid}  waiting" in status())
         marker.unlink()
         wait(lambda: not inbox.exists() and "Jev mode off" in status())
-        assert f"{worker.pid}  waiting" in status()
-        print("PASS disconnect clears the feed without releasing earlier tickets")
+        assert f"{approved.pid}  waiting" in status()
+        print("PASS manual mode observes and disconnect does not discard existing tickets")
     finally:
-        if "daemon" in locals() and daemon.poll() is None:
-            daemon.terminate()
-            daemon.wait(timeout=5)
-        for p in reversed(processes):
-            stop_fixture(p)
-
-
-with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
-    state = Path(tmp).resolve()
-    marker = state / "jev-enabled"
-    marker.touch()
-    (state / "profiles").write_text("newtool 300 1\n")
-    (state / "meter").write_text("2 0 1 4 .65")
-    (state / "bin").mkdir()
-    for name in ("make", "bin/newtool"):
-        shutil.copy2(root / "build/worker", state / name)
-    processes = []
-
-    # A non-shell parent captures output to a file. No agent ancestry,
-    # terminal or stdout pipe can grant local batch status here.
-    def launch():
-        fn = f"child-{len(processes)}"
-        with (state / fn).open("w") as f:
-            parent = sp.Popen([state / "make", "spawn"], cwd=state, stdout=f,
-                              stderr=sp.STDOUT, start_new_session=True)
-        processes.append(parent)
-        wait(lambda: (state / fn).read_text().strip())
-        return int((state / fn).read_text())
-
-    daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
-    try:
-        wait(lambda: "Jev mode observe" in status())
-        first = launch()
-        wait(lambda: f"{first}  priority" in status() and "builder indirect" in (state / "jev-inbox-v3").read_text())
-        key = (state / "jev-inbox-v3").read_text().split()[0]
-        (state / "jev-roles-v3").write_text(f"{key} w 900 {int(time.time()) + 600}\n")
-        wait(lambda: "Jev candidates 1" in status())
-        second = launch()
-        wait(lambda: f"{second}  priority" in status())
-        assert "Jev queued 0   Jev protected 0" in status()
-        print("PASS unfamiliar build child identified but left running in observation mode")
-        (state / "jev-apply-v3").touch()
-        wait(lambda: "Jev mode apply" in status())
-        third = launch()
-        wait(lambda: f"{third}  waiting" in status())
-        assert all(f"{pid}  priority" in status() for pid in (first, second))
-        assert "Jev queued 1   Jev protected 0" in status()
-        assert "Jev matches 1 " in status() and "Jev promotions 1" in status()
-        print("PASS opt-in only queues the new build child with a matching local parent and role")
-        (state / "jev-apply-v3").unlink()
-        wait(lambda: "Jev mode observe" in status())
-        fourth = launch()
-        wait(lambda: f"{fourth}  priority" in status())
-        assert f"{third}  waiting" in status()
-        (state / "meter.new").write_text("2 0 1 1 .15")
-        (state / "meter.new").replace(state / "meter")
-        wait(lambda: f"{third}  running" in status())
-        assert "Jev queued 1   Jev protected 0" in status()
-        print("PASS disabling preserves existing ticket and local controller resumes when safe")
-    finally:
-        if daemon.poll() is None:
+        if daemon and daemon.poll() is None:
             daemon.terminate()
             daemon.wait(timeout=5)
         for p in reversed(processes):
@@ -171,14 +152,16 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-roles-") as tmp:
 
 with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
     state = Path(tmp).resolve()
-    inbox = state / "jev-inbox-v3"
-    (state / "jev-enabled").touch()
-    (state / "jev-apply-v3").touch()
+    inbox = state / "jev-inbox-v4"
+    (state / "jev-enabled-v4").touch()
+    (state / "jev-apply-v4").touch()
     (state / "profiles").write_text("node 120 1\nbun 120 1\ntsc 120 1\n")
     (state / "meter").write_text("2 0 1 4 .65")
     for name in ("node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome"):
         shutil.copy2(root / "build/worker", state / name)
     parents = []
+    auto_roles = True
+    published = set()
 
     def terminal(*args, parent="devq-agent", exe="node"):
         p = sp.Popen([state / parent, "agent-pty", state / exe, *args], cwd=state,
@@ -192,11 +175,11 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         prior = terminal(*script)
         daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
         wait(lambda: "Jev mode apply" in status())
-        excluded = [terminal(*script, parent="terminal-host"), terminal(), terminal("--interactive"),
+        excluded = [terminal(*script, parent="terminal-host"), terminal("--interactive"),
                     terminal(*script, "--watch"), terminal(*script, "--inspect"),
                     terminal("test", "--hot", exe="bun"), terminal("server.js")]
         excluded += [terminal("test", "--isolate", flag, exe="bun")
-                     for flag in ("--watch", "--inspect", "--mystery")]
+                     for flag in ("--watch", "--inspect", "--repl")]
         worker = terminal(*script)
         test = terminal("test", "private.test.ts", exe="bun")
         wait(lambda: all(f"{pid}  waiting" in status() for pid in (worker, test)))
@@ -210,11 +193,9 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         wrapped = notice["pid"]
         assert wrapped != wrapper and notice["position"] == 3 and notice["reason"] == "earlier worker ahead", notice
         assert f"{wrapped}  waiting" in status()
-        print("PASS a dedicated DevQ terminal wrapper reports its queued child without a Jev request")
-        wait(lambda: len(lines()) == 1)
-        assert lines()[0].split()[1:] == [
-            "node", "dependency-script", "agent", "agent-terminal", "standalone",
-            "leaf", "other", "script-runner"]
+        wait(lambda: any(l.split("\t")[1:3] == ["node", "devqd-lab"] for l in lines()))
+        assert "private" not in inbox.read_text()
+        print("PASS wrapped and direct terminal launches reach Jev and report their queued child")
         assert f"{prior}  accounted" in status() and "Waiting 3 " in status()
         assert all(f"{pid}  " not in status() for pid in excluded)
         for pid in excluded + [prior] + [p.pid for p in parents]:
@@ -235,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         isolated = terminal("test", "--isolate", "suite.test.ts", exe="bun")
         iso_wrapper = terminal(*client[1:], "run", "--", state / "bun", "test",
                                "--isolate", "suite.test.ts", exe=client[0])
-        helper = terminal("scripts/compile.ts")
+        helper = terminal("socket", "scripts/compile.ts")
         wait(lambda: "Waiting 7 " in status() and f"{helper}  accounted" in status())
         jobs = [shell_job, shell_wrapper, isolated, iso_wrapper]
         wait(lambda: all(why(pid)["state"] == "waiting" for pid in jobs))
@@ -246,8 +227,8 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         for pid in (human, shell_job, shell_wrapper, iso_wrapper, helper):
             row = sp.check_output(["ps", "-p", str(pid), "-o", "state=,nice="], text=True).split()
             assert "T" not in row[0] and int(row[1]) == 0, (pid, row)
-        wait(lambda: len(lines()) == 2)
-        assert all(line.split()[4] == "agent-terminal" for line in lines())
+        wait(lambda: any(l.split("\t")[2] == "terminal-host" for l in lines()))
+        assert all(l.split("\t")[3][0] == "1" for l in lines() if l.split("\t")[1] == "bun")
         print("PASS direct and wrapped agent shell workers queue while human terminals and parents stay clear")
         print("PASS isolated Bun tests queue with and without a wrapper and helpers are accounting only")
         # Reproduce an npm process title rewritten after exec and an attached
@@ -271,6 +252,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
             wait(lambda: any("accounted" in l and l.endswith("  bun") for l in status().splitlines()))
             wait(lambda: f"chrome  [1 process, parent {browser}]" in status())
             assert why(hook)["state"] == why(browser)["state"] == "clear"
+            wait(lambda: any(l.split("\t")[1] == "chrome" for l in lines()))
             assert "Waiting 8 " in status()
             print("PASS Git hooks and detached automated Chrome count without suspending live protocols")
         finally:

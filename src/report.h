@@ -62,7 +62,8 @@ static Shares activity(Meter m, Other top[8]) {
     else if (r.ri_proc_start_abstime >= previous)
       elapsed = r.ri_user_time;
     *before = (DisplaySample){r.ri_proc_start_abstime, r.ri_user_time, current};
-    if (treeOf[pid] || find(jobs, nj, pid)) {
+    Job *job = find(jobs, nj, pid);
+    if (treeOf[pid] || (job && !job->roleExcluded)) {
       jobTime += elapsed * tickSeconds;
       continue;
     }
@@ -120,7 +121,7 @@ static void status(FILE *out, Meter m) {
   int waiting = nWaiting, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held)
+    if (j->held || j->roleExcluded)
       continue;
     if (j->observing)
       watch++;
@@ -136,7 +137,7 @@ static void status(FILE *out, Meter m) {
   double charged = browserMem;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    charged += j->active && j->material ? reserve(j) : j->mem;
+    if (!j->roleExcluded) charged += j->active && j->material ? reserve(j) : j->mem;
   }
   Other top[8] = {0};
   Shares share = activity(m, top);
@@ -172,13 +173,13 @@ static void status(FILE *out, Meter m) {
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   "
-          "Jev mode %s   Jev candidates %d   Jev exclusions %d   "
-          "Jev queued %lu   Jev protected %lu   "
-          "Jev matches %lu   Jev agree %lu   Jev evidence %lu   Jev confidence %lu   Jev promotions %lu   Completed/min %u\n",
+          "Jev mode %s   Jev scanned %d   Jev answered %d   Jev workers %d   Jev uncertain %d   "
+          "Jev overflow %d   Jev queued %lu   Jev protected %lu   Jev eligible %lu   "
+          "Jev timeouts %lu   Completed/min %u\n",
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes,
-          jevApply ? "apply" : jevEnabled ? "observe" : "off", jevMissed, jevProtected, jevQueued, jevExcluded,
-          jevDecisions.matches, jevDecisions.agree, jevDecisions.evidence, jevDecisions.confidence,
-          jevDecisions.promotions, completed_minute(completion_second(), 0));
+          jevApply ? "apply" : jevEnabled ? "observe" : "off", jevScanned, jevAnswered, jevWorkers,
+          jevUncertain, jevOverflow, jevQueued, jevExcluded, jevEligible, jevTimeouts,
+          completed_minute(completion_second(), 0));
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
           "hints %d   Jobs %.1f%%   Other %.1f%%   System %.1f%%   Unassigned %.1f%%"
@@ -195,7 +196,7 @@ static void status(FILE *out, Meter m) {
   }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held || (!dry && !j->material && !j->observing))
+    if (j->held || j->roleExcluded || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
             j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);

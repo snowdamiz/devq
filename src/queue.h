@@ -118,7 +118,9 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
          current.image == j->image && current.key == j->key;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
-  return !dry && !j->guarded && !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
+  return !dry && !j->guarded && !j->rolePending &&
+         (!(jevApply || j->rolePromoted) || (j->rolePromoted && valid_promotion(j))) &&
+         !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
          !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) && terminal_target(j, b) &&
          b->pbi_ppid == (unsigned)j->ppid &&
          (j->ppid > 1 || (j->detachedTest && j->ppid == 1 && (b->pbi_flags & PROC_FLAG_SLEADER)));
@@ -243,7 +245,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (p->kp_eproc.e_ppid == getppid())
       s = BATCH;
 #endif
-    if (s == IGNORE || (s == REVIEW && !jevPublishing && !jevApply))
+    if (s == IGNORE || (s == REVIEW && !jevApply))
       return false;
     j->launchScope = s;
     j->pid = pid;
@@ -281,13 +283,14 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->guarded |= !j->learnable || j->terminalObserve;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
-    // A review-only process has no retained job record. Only its first
-    // scan can promote it, even if the response arrives in the next scan.
-    if (j->launchScope == REVIEW && r.ri_proc_start_abstime <= previousScan)
-      j->guarded = true;
-    if (!jev_discover(j, j->launchScope == REVIEW && child_present(j->pid)))
-      return false;
+    if (j->terminalParent && !jevApply) j->guarded = true;
+    if (j->guarded || jevApply) {
+      j->priorityOnly = true;
+      j->eligible = false;
+    }
+    j->rolePending = jevApply && !j->guarded;
   }
+  jev_decide(j);
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
   if (dt <= 0 || dt >= 2)
@@ -303,8 +306,8 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   j->peakMem = fmax(j->peakMem, j->mem);
   j->consumed = seconds;
   j->last = now;
-  if (now - j->started >= OBSERVE)
-    j->observing = false;
+  if (j->rolePending) j->observing = true;
+  else if (j->seeded || j->learned || now - j->started >= OBSERVE) j->observing = false;
   if (!j->observing) {
     j->material |= expensive(fmax(j->estimateMem, j->peakMem), fmax(j->estimateCPU, j->peakCPU));
     if (!j->material)
@@ -428,7 +431,7 @@ static void collect(void) {
       /* A running test owns its children's wall-clock deadlines. Queue the
          runner, never freeze its attached helpers while its clock advances.
          Independent sessions and nested test suites keep their own tickets. */
-      if (depth == 0 && parent && parent->testRunner && !j->testRunner && !j->sessionLeader) {
+      if (parent && parent->testRunner && !j->testRunner && !j->sessionLeader) {
         j->guarded = j->priorityOnly = true;
         j->eligible = j->learnable = false;
       }
@@ -451,7 +454,6 @@ static void collect(void) {
       j->eligible = false;
       j->learnable = false;
     }
-    jev_protect(j);
   }
   qsort(jobs, nj, sizeof(Job), cmp);
 }
@@ -719,6 +721,7 @@ static void schedule(Meter m) {
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
+    if (j->roleExcluded) continue;
     bool sleepingParent = j->waitingChild && j->guarded && !j->held &&
                           j->last == now && j->cold > 0;
     if (sleepingParent)
@@ -775,7 +778,7 @@ static void schedule(Meter m) {
     if (j->held) {
       used += j->mem;
       cold += held_cold(j);
-    } else if (j->active || !j->material || j->observing)
+    } else if (j->roleExcluded || j->active || !j->material || j->observing)
       continue;
     if (!j->ticket) {
       /* Interleave new arrivals within the scan by birth, preserving socket

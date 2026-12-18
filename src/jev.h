@@ -1,41 +1,30 @@
-/* Only fixed, categorical context goes to the menu. Process identity,
-   credentials and all scheduling inputs stay on this Mac. */
+// Classification and OS control are separate. Every visible account
+// process gets an observation before any queue eligibility checks.
 typedef struct {
   uint64_t key;
-  double last;
-  const char *tool, *operation, *parent, *launch, *origin, *behavior, *ancestor, *entry;
-  bool batch;
-  unsigned evidence;
+  double last, first;
+  char executable[256], parent[256], flags[6];
 } JevSample;
+typedef struct {
+  uint64_t key, birth, image;
+  pid_t parent;
+  char comm[MAXCOMLEN + 1];
+  double seen;
+} JevIdentity;
+static JevIdentity jevIds[COUNT(pidmap)];
 typedef struct {
   uint64_t key;
   long long until;
   char kind;
   int score;
 } JevRole;
-static JevSample samples[MAXJ];
+static JevSample samples[MAXP];
 static JevRole roles[MAXP];
-static int sampleCount, roleCount, jevMissed, jevProtected;
-static unsigned long jevQueued, jevExcluded;
-static struct {
-  unsigned long matches, agree, evidence, confidence, promotions;
-} jevDecisions;
+static int sampleCount, roleCount, jevScanned, jevAnswered, jevWorkers, jevUncertain, jevOverflow;
+static unsigned long jevQueued, jevExcluded, jevEligible, jevTimeouts;
 static ino_t roleFile;
 static bool jevEnabled, jevApply, jevPublishing;
-
-static const char *tool_label(const char *exe) {
-  static const char *const tools[] = {
-      "bun", "node", "deno", "tsgo", "tsc", "go", "cargo", "rustc", "javac", "java", "gradle",
-      "swift", "swiftc", "swift-frontend", "xcodebuild", "clang", "clang++", "ld", "git", "cmake",
-      "python", "python3", "pytest", "ruby", "rspec", "dotnet", "esbuild", "vite", "webpack",
-      "eslint", "biome", "ffmpeg", "gcc", "g++", "zig", "docker", "wasm-opt"};
-  if (EQ(exe, "bun.native"))
-    return "bun";
-  for (size_t i = 0; i < COUNT(tools); i++)
-    if (EQ(exe, tools[i]))
-      return tools[i];
-  return "other";
-}
+static double jevLastScan;
 
 static int role_order(const void *a, const void *b) {
   uint64_t x = ((const JevRole *)a)->key, y = ((const JevRole *)b)->key;
@@ -43,7 +32,7 @@ static int role_order(const void *a, const void *b) {
 }
 static void read_roles(void) {
   struct stat st;
-  if (lstat("jev-roles-v3", &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+  if (lstat("jev-roles-v4", &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
       st.st_size > MAXP * 64) {
     roleCount = roleFile = 0;
     return;
@@ -52,7 +41,7 @@ static void read_roles(void) {
     return;
   roleCount = 0;
   roleFile = 0;
-  FILE *f = fopen("jev-roles-v3", "r");
+  FILE *f = fopen("jev-roles-v4", "r");
   if (!f)
     return;
   char line[80], extra;
@@ -61,7 +50,7 @@ static void read_roles(void) {
     JevRole h;
     if (strspn(line, "0123456789abcdef") == 16 && line[16] == ' ' && strchr(line, '\n') &&
         sscanf(line, "%16llx %c %4d %lld %c", &h.key, &h.kind, &h.score, &h.until, &extra) == 4 &&
-        h.key && h.score >= 700 && h.score <= 1000 && strchr("bawispo", h.kind) && h.until > t && h.until <= t + 30 * 86400)
+        h.key && h.score >= 0 && h.score <= 1000 && strchr("bawispou", h.kind) && h.until > t && h.until <= t + 30 * 86400)
       roles[roleCount++] = h;
   }
   if (ferror(f))
@@ -76,210 +65,194 @@ static JevRole role_for(uint64_t key) {
   const JevRole *r = bsearch(&query, roles, roleCount, sizeof(*roles), role_order);
   return r && r->until > time(NULL) ? *r : (JevRole){0};
 }
-static bool compiler_tool(const char *name) {
-  return IS(name, "tsgo", "tsc", "rustc", "javac", "swiftc", "swift-frontend", "clang",
-            "clang++", "ld", "gcc", "g++", "wasm-opt", "esbuild", "pytest", "rspec", "eslint");
+static bool worker_role(JevRole role) {
+  return role.kind == 'b' || role.kind == 'w';
 }
-static bool build_action(const char *op) {
-  return IS(op, "build", "test", "check", "compile", "lint", "bundle", "typecheck", "link");
-}
-static bool ambiguous(const Job *j) {
-  if (!j->key || !j->completeArgs || !j->operation || !j->origin || !j->launchScope ||
-      j->testRunner || j->terminalObserve || EQ(j->exe, "git") || protected_name(j->exe))
-    return false;
-  /* A compiler is unambiguous under an agent, but the same tool launched
-     by an unfamiliar service has no trusted batch ancestry. */
-  if (j->launchScope != BATCH)
-    return true;
-  return !compiler_tool(j->exe) && !(build_action(j->operation) && !EQ(tool_label(j->exe), "other"));
-}
-static const char *parent_label(const char *n) {
-  if (sponsor(n)) return "agent";
-  if (shell(n)) return "shell";
-  if (IS(n, "devqd", "devqd-lab")) return "wrapper";
-  if (IS(n, "npm", "npx", "yarn", "pnpm", "make", "ninja", "cargo", "xcodebuild") ||
-      compiler_tool(n)) return "builder";
-  if (IS(n, "node", "bun", "bun.native", "deno", "python", "python3", "ruby", "java"))
-    return "runtime";
-  return "other";
-}
-static const char *launch_label(const Job *j) {
-  if (j->terminalParent) return j->terminalWrapped ? "wrapper" : "agent-terminal";
-  if (j->launchScope == INDIRECT) return "indirect";
-  if (j->launchScope == REVIEW) return "service";
-  const char *label = "runner";
-  pid_t pp = j->ppid;
-  for (int depth = 0; pp > 1 && depth < 48; depth++) {
-#ifdef LAB
-    // The test driver is the sandbox root. Its own devq run invocation
-    // is outside the fixture, unlike a wrapper launched inside it.
-    if (pp == getppid()) break;
-#endif
-    struct kinfo_proc *p = lookup(pp);
-    if (!p) break;
-    const char *n = p->kp_proc.p_comm;
-    if (sponsor(n)) return "agent";
-    if (IS(n, "devqd", "devqd-lab")) return "wrapper";
-    if (shell(n)) label = "shell";
-    if (p->kp_eproc.e_flag & EPROC_SLEADER) break;
-    pp = p->kp_eproc.e_ppid;
+static bool role_allows(enum Scope launch, JevRole role) {
+  if (!worker_role(role) || role.score > 1000) return false;
+  switch (launch) {
+  case BATCH: return role.score >= 750;
+  case INDIRECT: return role.score >= 900;
+  case REVIEW: return role.score >= 950;
+  default: return false;
   }
-  return label;
-}
-// Look above the immediate parent for a task runner, even across
-// intermediate shells. Stop at a session boundary or missing metadata.
-static const char *ancestor_label(struct kinfo_proc *p) {
-  for (int i = 0; p && i < 6 && !(p->kp_eproc.e_flag & EPROC_SLEADER); i++) {
-    p = lookup(p->kp_eproc.e_ppid);
-    if (!p) break;
-    const char *label = parent_label(p->kp_proc.p_comm);
-    if (!IS(label, "other", "shell")) return label;
-  }
-  return "other";
-}
-static JevSample context_for(const Job *j, const char *behavior) {
-  struct kinfo_proc *parent = lookup(j->ppid);
-  JevSample s = {.tool = tool_label(j->exe), .operation = j->operation,
-                 .parent = parent ? parent_label(parent->kp_proc.p_comm) : "other",
-                 .ancestor = ancestor_label(parent), .entry = j->entry ? j->entry : "unknown",
-                 .launch = launch_label(j), .origin = j->origin, .behavior = behavior,
-                 .last = now, .batch = j->launchScope == BATCH};
-  // Count independent signal families once each. A script name, runtime
-  // or ancestor by itself is never permission to pause a process.
-  if (EQ(behavior, "leaf") && !IS(s.entry, "language-service", "browser-tool")) {
-    s.evidence = (compiler_tool(j->exe) || build_action(s.operation) ||
-                  IS(s.entry, "type-checker", "test-runner", "code-quality")) +
-                 IS(s.origin, "project", "toolchain") + EQ(s.parent, "builder");
-  }
-  char identity[256];
-  int n = snprintf(identity, sizeof(identity), "v3 %016llx %016llx %s %s %s %s %s %s %s %s",
-                   j->key, j->image, s.tool, s.operation, s.parent, s.launch, s.origin,
-                   behavior, s.ancestor, s.entry);
-  if (n > 0 && (size_t)n < sizeof(identity))
-    s.key = tag(identity, (size_t)n);
-  return s;
-}
-static void remember(JevSample s) {
-  if (!s.key || EQ(s.launch, "wrapper")) return;
-  int i = 0;
-  while (i < sampleCount && samples[i].key != s.key) i++;
-  if (i == MAXJ) return;
-  if (i == sampleCount) sampleCount++;
-  samples[i] = s;
-}
-enum RoleChange { UNCHANGED, PROTECT, PROMOTE };
-static enum RoleChange compare_role(JevSample s, JevRole r) {
-  if (!r.kind || r.score < 700 || r.score > 1000 || EQ(s.launch, "wrapper")) return UNCHANGED;
-  if (!s.batch && s.evidence && (r.kind == 'b' || r.kind == 'w')) {
-    // A service has no batch ancestry. Require corroboration even for
-    // a very confident answer. Never infer a service from a filename.
-    if (EQ(s.launch, "service"))
-      return s.evidence >= 2 && r.score >= 950 ? PROMOTE : UNCHANGED;
-    return r.score >= (s.evidence >= 2 ? 750 : 900) ? PROMOTE : UNCHANGED;
-  }
-  // Only opt out of batch control. Browser pre-launch stays local.
-  if (s.batch && EQ(s.behavior, "leaf") && strchr("asipo", r.kind)) {
-    bool corroborated = EQ(s.entry, "language-service") || EQ(s.entry, "browser-tool");
-    return r.score >= (corroborated ? 700 : 850) ? PROTECT : UNCHANGED;
-  }
-  return UNCHANGED;
-}
-/* Count exact cached matches once on fresh launches, never on the
-   periodic suggestions feed or a subsequent safety recheck. */
-static enum RoleChange assess_role(JevSample s, JevRole role) {
-  if (!role.kind || EQ(s.launch, "wrapper")) return UNCHANGED;
-  jevDecisions.matches++;
-  enum RoleChange change = compare_role(s, role);
-  if (change == PROMOTE) jevDecisions.promotions++;
-  if (change != UNCHANGED) return change;
-  bool worker = role.kind == 'w' || role.kind == 'b';
-  if (worker == s.batch) {
-    jevDecisions.agree++;
-  } else {
-    // Would perfect confidence change this decision under the same rules?
-    role.score = 1000;
-    if (compare_role(s, role) == UNCHANGED) jevDecisions.evidence++;
-    else jevDecisions.confidence++;
-  }
-  return UNCHANGED;
-}
-/* Called only on first discovery. An in-flight API answer cannot park a
-   running process. Absence, uncertainty and manual mode preserve local rules. */
-static bool jev_discover(Job *j, bool hasChildren) {
-  bool review = j->launchScope == REVIEW;
-  if (!jevEnabled || !ambiguous(j) || (!review && !jevApply)) return !review;
-  JevSample s = context_for(j, hasChildren ? "children" : connected(j->pid) ? "network" : "leaf");
-  if (review && jevPublishing && (s.evidence || !EQ(s.tool, "other") || EQ(s.ancestor, "builder")))
-    remember(s);
-  if (!jevApply || j->guarded || !j->learnable) return !review;
-  enum RoleChange change = assess_role(s, role_for(s.key));
-  if (change == PROMOTE) {
-    j->rolePromoted = j->eligible = true;
-    j->priorityOnly = false;
-    j->roleKey = s.key;
-    return true;
-  }
-  if (change == PROTECT && !review) {
-    j->roleProtect = true;
-    j->roleKey = s.key;
-  }
-  return !review;
-}
-static bool valid_promotion(const Job *j) {
-  if (!jevApply || !ambiguous(j) || scope(j->pid) != j->launchScope) return false;
-  JevSample s = context_for(j, "leaf");
-  return s.key == j->roleKey && compare_role(s, role_for(s.key)) == PROMOTE;
-}
-// Called after the normal observation, child, connection and session
-// checks. Count an exclusion only when it changes local eligibility.
-static void jev_protect(Job *j) {
-  if (!j->roleProtect || !j->material || j->observing) return;
-  j->roleProtect = false;
-  if (!jevApply || !j->eligible || j->active || j->guarded || j->priorityOnly ||
-      j->child || j->held || j->wasParent) return;
-  JevSample s = context_for(j, "leaf");
-  if (s.key != j->roleKey || compare_role(s, role_for(s.key)) != PROTECT) return;
-  j->guarded = j->priorityOnly = true;
-  j->eligible = j->learnable = false;
-  jevExcluded++;
 }
 static void jev_refresh(Meter m) {
-  static double published = -10;
-  jevEnabled = !access("jev-enabled", F_OK);
-  jevApply = jevEnabled && !m.manual && !access("jev-apply-v3", F_OK);
-  jevPublishing = jevEnabled && now - published >= 1;
+  jevEnabled = !access("jev-enabled-v4", F_OK);
+  jevApply = jevEnabled && !m.manual && !access("jev-apply-v4", F_OK);
+  jevPublishing = jevEnabled && (!jevLastScan || now - jevLastScan >= 1);
   if (!jevEnabled) {
-    if (published >= 0) unlink("jev-inbox-v3");
-    published = -10;
+    if (jevLastScan) {
+      unlink("jev-inbox-v4");
+      memset(jevIds, 0, sizeof(jevIds));
+    }
+    jevLastScan = 0;
     sampleCount = roleCount = roleFile = 0;
-    jevMissed = jevProtected = 0;
-  } else if (jevPublishing) {
-    published = now;
+    jevScanned = jevAnswered = jevWorkers = jevUncertain = jevOverflow = 0;
+  } else {
     read_roles();
-    for (int i = sampleCount - 1; i >= 0; i--)
-      if (now - samples[i].last > 5)
-        samples[i] = samples[--sampleCount];
+    if (jevPublishing) {
+      jevLastScan = now;
+      for (int i = sampleCount - 1; i >= 0; i--)
+        if (now - samples[i].last > 5)
+          samples[i] = samples[--sampleCount];
+    }
   }
 }
+
+static void basename_only(char out[256], const char *path) {
+  const char *name = base(path);
+  if (!*name || strlen(name) >= 256 || strpbrk(name, "\\:\n\t\r\033")) name = "unknown";
+  strlcpy(out, name, 256);
+}
+
+static uint64_t jev_key(const JevSample *sample, uint64_t image, uint64_t parent, uint64_t shape) {
+  uint64_t atoms[] = {4, image, parent, shape, tag(sample->flags, 5)};
+  return tag(atoms, sizeof(atoms));
+}
+
+// Group identical launches locally. No PID, path, digest or argument is
+// part of a provider request. Keep short-lived observations across polls.
+static bool remember(JevSample s) {
+  for (int i = 0; i < sampleCount; i++) {
+    if (samples[i].key == s.key) {
+      samples[i].last = now;
+      return true;
+    }
+  }
+  if (sampleCount == MAXP) {
+    // Prefer live processes over departed observations during a burst.
+    int oldest = 0;
+    for (int i = 1; i < sampleCount; i++)
+      if (samples[i].last < samples[oldest].last) oldest = i;
+    if (samples[oldest].last == now) return false;
+    samples[oldest] = samples[--sampleCount];
+  }
+  s.first = s.last = now;
+  samples[sampleCount++] = s;
+  return true;
+}
+static void jev_scan(void) {
+  if (!jevEnabled) return;
+  static bool children[COUNT(pidmap)];
+  memset(children, 0, sizeof(children));
+  for (unsigned i = 0; i < count; i++) {
+    unsigned pp = procs[i].kp_eproc.e_ppid;
+    if (pp < COUNT(children)) children[pp] = true;
+  }
+  jevScanned = jevAnswered = jevWorkers = jevUncertain = jevOverflow = 0;
+  for (unsigned i = 0; i < count; i++) {
+    struct kinfo_proc *p = procs + i;
+    pid_t pid = p->kp_proc.p_pid, pp = p->kp_eproc.e_ppid;
+    if (pid <= 0 || p->kp_proc.p_stat == SZOMB) continue;
+#ifdef LAB
+    if (pid == getpid() || !in_lab(pid)) continue;
+#endif
+    jevScanned++;
+    struct timeval start = p->kp_proc.p_starttime;
+    uint64_t birth = start.tv_sec * 1000000ULL + start.tv_usec;
+    JevIdentity scratch = {0}, *id = (unsigned)pid < COUNT(jevIds) ? &jevIds[pid] : &scratch;
+    if (jevPublishing || !id->key || id->birth != birth || id->parent != pp ||
+        !EQ(id->comm, p->kp_proc.p_comm)) {
+      char path[PROC_PIDPATHINFO_MAXSIZE] = "", parent[PROC_PIDPATHINFO_MAXSIZE] = "";
+      bool havePath = proc_pidpath(pid, path, sizeof(path)) > 0;
+      if (!havePath) path[0] = 0;
+      if (pp <= 1 || !lookup(pp) || proc_pidpath(pp, parent, sizeof(parent)) <= 0) parent[0] = 0;
+      JevSample sample = {0};
+      basename_only(sample.executable, path);
+      basename_only(sample.parent, parent);
+      bool bundle = HAS(path, ".app/");
+      sample.flags[0] = (p->kp_proc.p_flag & P_CONTROLT) ? '1' : '0';
+      sample.flags[1] = bundle ? '1' : '0';
+      sample.flags[2] = (unsigned)pid < COUNT(children) && children[pid] ? '1' : '0';
+      sample.flags[3] = socket_state(pid, false) ? '1' : '0';
+      sample.flags[4] = (p->kp_eproc.e_flag & EPROC_SLEADER) ? '1' : '0';
+      // Keep different CLI tasks isolated even if the public names agree.
+      // Opaque processes are still included with the available metadata.
+      uint64_t shape = 0;
+      if (havePath && !bundle && !system_path(path) && !protected_name(base(path))) {
+        Job local = {.pid = pid};
+        if (read_arguments(&local, path, false, &shape)) shape = local_key(pid, shape);
+      }
+      id->image = havePath ? tag(path, strlen(path)) : 0;
+      sample.key = jev_key(&sample, id->image, tag(parent, strlen(parent)), shape);
+      id->key = remember(sample) ? sample.key : 0;
+      id->birth = birth;
+      id->parent = pp;
+      strlcpy(id->comm, p->kp_proc.p_comm, sizeof(id->comm));
+    }
+    id->seen = now;
+    if (!id->key) { jevOverflow++; continue; }
+    JevRole role = role_for(id->key);
+    if (role.kind) {
+      jevAnswered++;
+      if (role.kind == 'u') jevUncertain++;
+      if (worker_role(role)) jevWorkers++;
+    }
+  }
+}
+
 static void jev_publish(void) {
   if (!jevPublishing) return;
-  for (int i = 0; i < nj; i++) {
-    Job *j = jobs + i;
-    if (!ambiguous(j) || (!j->material && !expensive(j->peakMem, j->peakCPU))) continue;
-    remember(context_for(j, j->wasParent ? "children" : connected(j->pid) ? "network" : "leaf"));
-  }
-  jevMissed = jevProtected = 0;
-  FILE *f = fopen("jev-inbox-v3.new", "w");
+  FILE *f = fopen("jev-inbox-v4.new", "w");
   if (!f) return;
   for (int i = 0; i < sampleCount; i++) {
-    JevSample s = samples[i];
-    enum RoleChange change = compare_role(s, role_for(s.key));
-    jevMissed += change == PROMOTE;
-    jevProtected += change == PROTECT && s.batch;
-    fprintf(f, "%016llx %s %s %s %s %s %s %s %s\n", s.key, s.tool, s.operation, s.parent,
-            s.launch, s.origin, s.behavior, s.ancestor, s.entry);
+    JevSample *s = samples + i;
+    fprintf(f, "%016llx\t%s\t%s\t%s\t%d\n", s->key, s->executable, s->parent,
+            s->flags, s->first > booted + .1 && now - s->first < 4 && s->last == now);
   }
   bool ok = !ferror(f);
   if (!fclose(f) && ok)
-    rename("jev-inbox-v3.new", "jev-inbox-v3");
+    rename("jev-inbox-v4.new", "jev-inbox-v4");
+}
+
+static uint64_t observed_key(const Job *j) {
+  if ((unsigned)j->pid >= COUNT(jevIds)) return 0;
+  const JevIdentity *id = jevIds + j->pid;
+  return id->seen == now && id->birth == j->birth && id->parent == j->ppid &&
+         id->image == j->image ? id->key : 0;
+}
+static bool valid_promotion(const Job *j) {
+  if (!jevApply || !j->roleKey || observed_key(j) != j->roleKey) return false;
+  if (j->launchScope != BATCH && scope(j->pid) != j->launchScope) return false;
+  return role_allows(j->launchScope, role_for(j->roleKey));
+}
+
+// Unknown work can run during observation. An answer arriving after the
+// window cannot freeze a running worker. Never wait for the network here.
+static void jev_decide(Job *j) {
+  if (j->held || j->rolePromoted || !jevApply) {
+    if (!jevApply && j->rolePending) {
+      j->rolePending = false;
+      j->guarded = j->priorityOnly = true;
+      j->eligible = false;
+    }
+    return;
+  }
+  uint64_t key = observed_key(j);
+  JevRole role = role_for(key);
+  // Existing and timed-out processes can be reattributed for display,
+  // but a late answer can never grant them admission privileges.
+  if (role.kind && strchr("ipo", role.kind) && role.score >= 700) {
+    j->roleExcluded = true;
+    j->learnable = false;
+  }
+  if (!j->rolePending || j->active) return;
+  bool fresh = now - j->started < 4;
+  if (fresh && !j->guarded && !role.kind) return;
+  j->rolePending = false;
+  if (fresh && !j->guarded && j->key && j->completeArgs &&
+      role_allows(j->launchScope, role)) {
+    j->roleKey = key;
+    j->rolePromoted = j->eligible = true;
+    j->priorityOnly = false;
+    jevEligible++;
+  } else {
+    j->guarded = j->priorityOnly = true;
+    j->eligible = false;
+    if (role.kind && strchr("sipo", role.kind) && role.score >= 700) {
+      jevExcluded++;
+    }
+    if (!fresh && !role.kind) jevTimeouts++;
+  }
 }

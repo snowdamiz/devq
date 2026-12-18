@@ -40,15 +40,15 @@ import Foundation
       """
     let s = Snapshot(input)
     precondition(s.completedPerMinute == nil)
-    precondition(s.jevCandidates == nil && s.jevExclusions == nil && s.jevQueued == nil && s.jevProtected == nil)
+    precondition(s.jevScanned == nil && s.jevAnswered == nil && s.jevQueued == nil && s.jevProtected == nil)
     let impact = Snapshot(input.replacingOccurrences(of: "Released 0",
-      with: "Released 7   Jev mode observe   Jev candidates 16   Jev exclusions 0   Jev queued 2   Jev protected 3" +
-        "   Jev matches 12   Jev agree 3   Jev evidence 1   Jev confidence 2   Jev promotions 3   Completed/min 4"))
-    precondition(impact.jevMode == "observe" && impact.jevCandidates == 16 && impact.jevExclusions == 0 && impact.completedPerMinute == 4)
+      with: "Released 7   Jev mode observe   Jev scanned 16   Jev answered 0   Jev queued 2   Jev protected 3" +
+        "   Jev workers 0   Jev uncertain 0   Jev overflow 1   Jev eligible 12   Jev timeouts 3   Completed/min 4"))
+    precondition(impact.jevMode == "observe" && impact.jevScanned == 16 && impact.jevAnswered == 0 && impact.completedPerMinute == 4)
     precondition(impact.jevQueued == 2 && impact.jevProtected == 3)
-    precondition(s.jevMatches == nil && !s.jevImpactHelp.contains("cached"))
-    precondition(impact.jevMatches == 12 && impact.jevAgree == 3 && impact.jevEvidence == 1 &&
-      impact.jevConfidence == 2 && impact.jevPromotions == 3 && impact.jevImpactHelp.contains("12 cached"))
+    precondition(s.jevEligible == nil)
+    precondition(impact.jevEligible == 12 && impact.jevWorkers == 0 && impact.jevOverflow == 1 &&
+      impact.jevUncertain == 0 && impact.jevTimeouts == 3 && impact.jevImpactHelp.contains("12 workers"))
     print("PASS Jev classification counts distinguish zero from an older controller")
     func rate(_ text: String) -> Int? {
       Snapshot(input.replacingOccurrences(of: "Released 0", with: "Released 7   Completed/min \(text)")).completedPerMinute

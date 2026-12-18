@@ -768,131 +768,51 @@ static void test_coverage(void) {
 }
 
 static void test_roles(void) {
-  Job j = {.key = 3, .image = 4, .launchScope = INDIRECT, .completeArgs = true,
-           .operation = "script", .origin = "standalone", .exe = "node"};
-  JevSample plain = context_for(&j, "leaf");
-  JevRole build = {.kind = 'b', .score = 900};
-  JevRole worker = {.kind = 'w', .score = 900};
-  assert(ambiguous(&j) && compare_role(plain, build) == UNCHANGED);
-  j.origin = "project";
-  JevSample dev = context_for(&j, "leaf");
-  assert(dev.key != plain.key && compare_role(dev, build) == PROMOTE);
-  assert(compare_role(dev, worker) == PROMOTE && compare_role(dev, (JevRole){0}) == UNCHANGED);
-  assert(compare_role(dev, (JevRole){.kind = 'a', .score = 990}) != PROMOTE);
-  JevSample server = context_for(&j, "network"), parent = context_for(&j, "children");
-  assert(server.key != dev.key && parent.key != dev.key && server.key != parent.key);
-  assert(compare_role(server, worker) == UNCHANGED && compare_role(parent, build) == UNCHANGED);
-  worker.score = 899;
-  assert(compare_role(dev, worker) == UNCHANGED);
-  j.operation = "build";
-  JevSample corroborated = context_for(&j, "leaf");
-  worker.score = 750;
-  assert(compare_role(corroborated, worker) == PROMOTE);
-  worker.score--;
-  assert(compare_role(corroborated, worker) == UNCHANGED);
-  j.launchScope = REVIEW;
-  worker.score = 949;
-  assert(compare_role(context_for(&j, "leaf"), worker) == UNCHANGED);
-  worker.score++;
-  assert(compare_role(context_for(&j, "leaf"), worker) == PROMOTE);
-  j.operation = "script";
-  assert(compare_role(context_for(&j, "leaf"), worker) == UNCHANGED);
-  j.launchScope = BATCH;
-  JevSample batch = context_for(&j, "leaf");
-  assert(batch.key != dev.key);
-  assert(assess_role(batch, worker) == UNCHANGED);
-  assert(assess_role(plain, worker) == UNCHANGED);
-  assert(assess_role(dev, (JevRole){.kind = 'w', .score = 899}) == UNCHANGED);
-  assert(assess_role(dev, worker) == PROMOTE);
-  assert(assess_role(dev, (JevRole){0}) == UNCHANGED);
-  assert(compare_role(dev, worker) == PROMOTE);
-  assert(jevDecisions.matches == 4 && jevDecisions.agree == 1 && jevDecisions.evidence == 1 &&
-         jevDecisions.confidence == 1 && jevDecisions.promotions == 1);
-  puts("PASS Jev launch counters exclude cache misses and later eligibility checks");
-  for (const char *p = "asipo"; *p; p++)
-    assert(compare_role(batch, (JevRole){.kind = *p, .score = 850}) == PROTECT);
-  JevRole session = {.kind = 'i', .score = 700};
-  assert(compare_role(batch, session) == UNCHANGED);
-  j.entry = "language-service";
-  batch = context_for(&j, "leaf");
-  assert(compare_role(batch, session) == PROTECT);
-  batch.launch = "wrapper";
-  assert(compare_role(batch, session) == UNCHANGED);
-  remember(batch);
-  assert(!sampleCount);
-  j.entry = NULL;
-  puts("PASS risk thresholds, corroboration, launch boundaries and wrapper exclusion");
-  j.completeArgs = false;
-  assert(!ambiguous(&j));
-  j.completeArgs = true;
-  strlcpy(j.exe, "rustc", sizeof(j.exe));
-  assert(!ambiguous(&j));
-  j.launchScope = REVIEW;
-  assert(ambiguous(&j));
-  strlcpy(j.exe, "codex", sizeof(j.exe));
-  assert(!ambiguous(&j) && !jev_discover(&j, false));
-  char *module[] = {"python3", "-m", "pytest"};
-  assert(EQ(operation(3, module), "test"));
-  char *script[] = {"node", "--enable-source-maps", "/private/node_modules/vitest/run.mjs"};
-  assert(EQ(operation(3, script), "test-script"));
-  assert(EQ(entry_label(runtime_path(3, script)), "test-runner"));
-  assert(EQ(entry_label("node_modules/tinypool/dist/entry.js"), "worker-pool"));
-  assert(EQ(entry_label("/private/node_modules/typescript/lib/tsserver.js"), "language-service"));
-  assert(EQ(entry_label("private-file.js"), "unknown"));
-  char *preload[] = {"node", "--import", "/private/loader.mjs", "node_modules/.bin/vitest"};
-  assert(!runtime_path(3, preload));
-  assert(EQ(entry_label(runtime_path(4, preload)), "test-runner"));
-  char *cmd[] = {"node", "node_modules/.bin/vite-node", "--config", "private.mjs", "work.ts", "--only=one"};
-  char *flags[] = {"bun", "test", "--isolate", "--timeout=20000", "--seed", "100", "suite.ts"};
-  assert(terminal_batch("bun", 7, flags));
-  assert(!terminal_batch("bun", 5, flags));
-  flags[5] = "NaN";
-  assert(!terminal_batch("bun", 7, flags));
-  const char *excluded[] = {"--watch", "--hot", "--inspect", "--interactive", "--other", "--timeout="};
-  for (size_t i = 0; i < COUNT(excluded); i++) {
-    flags[3] = (char *)excluded[i];
-    assert(!terminal_batch("bun", 4, flags));
-  }
-  puts("PASS isolated terminal tests accept finite options and reject interactive or ambiguous flags");
-  assert(terminal_batch("node", 6, cmd));
-  assert(!terminal_batch("node", 4, cmd));
-  cmd[5] = "--watch";
-  assert(!terminal_batch("node", 6, cmd));
-  cmd[4] = "server.ts";
-  assert(!terminal_batch("node", 5, cmd));
-  script[2] = "scripts/private.ts";
-  assert(EQ(operation(3, script), "project-script"));
-  script[1] = "--token";
-  assert(EQ(operation(3, script), "unknown") && !runtime_path(3, script));
-  script[1] = "--eval";
-  assert(EQ(operation(3, script), "evaluate"));
-  assert(EQ(script_label("node_modules/tool/cli.js"), "dependency-script"));
-  assert(EQ(script_label("/private/build.ts"), "build-script"));
-  assert(!build_action("build-script")); // a filename alone never authorizes a stop
-  assert(EQ(script_label("/private/main.js"), "script") && !script_label("private"));
-  puts("PASS role evidence, new behavior keys, browser boundary and local exemptions");
-
-  // Model an already screened, headless leaf with valid file descriptors.
-  Job fresh = {.pid = getpid(), .key = 3, .image = 4, .launchScope = INDIRECT,
-               .completeArgs = true, .operation = "build", .origin = "project",
-               .exe = "codegen", .learnable = true, .priorityOnly = true};
-  JevSample leaf = context_for(&fresh, "leaf");
-  roles[0] = (JevRole){.key = leaf.key, .until = time(NULL) + 60, .kind = 'b', .score = 940};
-  roleCount = 1;
-  jevEnabled = true;
-  assert(jev_discover(&fresh, false) && !fresh.eligible && !fresh.rolePromoted);
+  JevRole worker = {.key = 11, .until = time(NULL) + 60, .kind = 'w', .score = 750};
+  assert(role_allows(BATCH, worker) && !role_allows(INDIRECT, worker));
+  worker.score = 900;
+  assert(role_allows(INDIRECT, worker) && !role_allows(REVIEW, worker));
+  worker.score = 950;
+  assert(role_allows(REVIEW, worker) && !role_allows(IGNORE, worker));
+  for (const char *p = "sipaou"; *p; p++)
+    assert(!role_allows(BATCH, (JevRole){.kind = *p, .score = 1000}));
+  assert(!role_allows(BATCH, (JevRole){0}));
+  puts("PASS only sufficiently confident Jev worker and build roles can authorize control");
+  Job j = {.pid = 12, .ppid = 10, .image = 4, .birth = 42, .key = 9, .rolePending = true,
+           .completeArgs = true, .launchScope = BATCH, .started = now, .exe = "rustc"};
+  jevIds[12] = (JevIdentity){.birth = 42, .parent = 10, .seen = now, .key = 11, .image = 4};
   jevApply = true;
-  Job guarded = fresh;
+  jev_decide(&j);
+  assert(j.rolePending && !j.eligible);
+  roles[0] = worker;
+  roleCount = 1;
+  Job late = j, guarded = j, reused = j, refused = j;
+  late.started -= 5;
   guarded.guarded = true;
-  assert(jev_discover(&guarded, false) && !guarded.eligible && !guarded.rolePromoted);
+  reused.birth++;
+  jev_decide(&late);
+  jev_decide(&guarded);
+  jev_decide(&reused);
+  assert(!late.eligible && !guarded.eligible && !reused.eligible);
+  jev_decide(&j);
+  assert(j.eligible && valid_promotion(&j));
+  roles[0].kind = 'p';
+  jev_decide(&refused);
+  assert(!refused.eligible && refused.guarded && !valid_promotion(&j));
+  roles[0] = worker;
   roles[0].until = time(NULL) - 1;
-  assert(jev_discover(&fresh, false) && !fresh.eligible);
-  roles[0].until = time(NULL) + 60;
-  if (!connected(getpid()))
-    assert(jev_discover(&fresh, false) && fresh.eligible && fresh.rolePromoted && !fresh.priorityOnly);
-  jevApply = jevEnabled = false;
+  assert(!valid_promotion(&j));
+  jevApply = false;
   roleCount = 0;
-  puts("PASS role observation, opt-in, guard and expiry checks");
+  puts("PASS role changes, PID reuse, expiry and late replies never grant control");
+  char name[256];
+  basename_only(name, "/private/projects/Unseen Tool");
+  assert(EQ(name, "Unseen Tool"));
+  basename_only(name, "/tmp/unsafe\nname");
+  assert(EQ(name, "unknown"));
+  char *watch[] = {"never-seen", "--watch"};
+  assert(interactive_args(2, watch));
+  puts("PASS private paths and control characters stay out of the classification feed");
 }
 
 int main(void) {
@@ -940,21 +860,21 @@ int main(void) {
   char *task[] = {"bun", "run", "preview", "--token", "one"};
   uint64_t preview = signature("bun", 5, task);
   task[4] = "two";
-  assert(preview && signature("bun", 5, task) == preview && EQ(operation(5, task), "run"));
+  assert(preview && signature("bun", 5, task) == preview);
   task[2] = "build";
   uint64_t buildKey = signature("bun", 5, task);
-  assert(buildKey && buildKey != preview && EQ(operation(5, task), "build"));
+  assert(buildKey && buildKey != preview);
   task[2] = "lint";
-  assert(signature("bun", 5, task) != buildKey && EQ(operation(5, task), "lint"));
+  assert(signature("bun", 5, task) != buildKey);
   task[2] = "--silent";
   task[3] = "private-one";
   uint64_t opaque = signature("bun", 4, task);
   task[3] = "private-two";
-  assert(opaque && signature("bun", 4, task) != opaque && EQ(operation(4, task), "run"));
+  assert(opaque && signature("bun", 4, task) != opaque);
   char *prefixed[] = {"bun", "--bun", "run", "preview"};
   uint64_t before = signature("bun", 4, prefixed);
   prefixed[3] = "build";
-  assert(before && signature("bun", 4, prefixed) != before && EQ(operation(4, prefixed), "build"));
+  assert(before && signature("bun", 4, prefixed) != before);
   task[2] = "--token";
   assert(!signature("bun", 4, task) && !local_key(getpid(), 0));
   puts("PASS private task keys separate run selectors and ignore credential values");

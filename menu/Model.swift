@@ -66,16 +66,13 @@ struct Snapshot {
   var pressure = 0, learned = 0, cores = 0
   var completedPerMinute: Int?
   var jevMode: String?
-  var jevCandidates: Int?, jevExclusions: Int?, jevQueued: Int?, jevProtected: Int?
-  var jevMatches: Int?, jevAgree: Int?, jevEvidence: Int?, jevConfidence: Int?, jevPromotions: Int?
+  var jevScanned: Int?, jevAnswered: Int?, jevWorkers: Int?, jevUncertain: Int?, jevOverflow: Int?
+  var jevQueued: Int?, jevProtected: Int?, jevEligible: Int?, jevTimeouts: Int?
   var jevImpactHelp: String {
-    guard let matches = jevMatches, let agree = jevAgree, let evidence = jevEvidence,
-          let confidence = jevConfidence, let promotions = jevPromotions else {
+    guard let eligible = jevEligible, let timeouts = jevTimeouts else {
       return "Jobs paused or protected by Jev since the controller started."
     }
-    return "\(matches) cached role matches on new launches. \(agree) agreed with local rules, " +
-      "\(evidence) lacked local evidence and \(confidence) fell below the confidence threshold. " +
-      "\(promotions) became eligible to queue. Only actual pauses count as queued."
+    return "\(eligible) workers qualified for scheduling. \(timeouts) missed the initial review window and kept running."
   }
   var ram = 0.0, jobCPU = 0.0, charged = 0.0
   var systemCPU: Double?
@@ -149,15 +146,15 @@ struct Snapshot {
     for i in metrics[3].indices where metrics[3][i] == "Jev" && i + 2 < metrics[3].count {
       if metrics[3][i + 1] == "mode" { jevMode = String(metrics[3][i + 2]) }
       guard let count = Int(metrics[3][i + 2]), count >= 0 else { continue }
-      if metrics[3][i + 1] == "candidates" { jevCandidates = count }
-      if metrics[3][i + 1] == "exclusions" { jevExclusions = count }
+      if metrics[3][i + 1] == "scanned" { jevScanned = count }
+      if metrics[3][i + 1] == "answered" { jevAnswered = count }
+      if metrics[3][i + 1] == "workers" { jevWorkers = count }
+      if metrics[3][i + 1] == "uncertain" { jevUncertain = count }
+      if metrics[3][i + 1] == "overflow" { jevOverflow = count }
       if metrics[3][i + 1] == "queued" { jevQueued = count }
       if metrics[3][i + 1] == "protected" { jevProtected = count }
-      if metrics[3][i + 1] == "matches" { jevMatches = count }
-      if metrics[3][i + 1] == "agree" { jevAgree = count }
-      if metrics[3][i + 1] == "evidence" { jevEvidence = count }
-      if metrics[3][i + 1] == "confidence" { jevConfidence = count }
-      if metrics[3][i + 1] == "promotions" { jevPromotions = count }
+      if metrics[3][i + 1] == "eligible" { jevEligible = count }
+      if metrics[3][i + 1] == "timeouts" { jevTimeouts = count }
     }
     learned = Int(metrics[4][7]) ?? 0
     workers = lines.dropFirst(6).compactMap(Worker.init)

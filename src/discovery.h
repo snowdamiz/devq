@@ -63,9 +63,8 @@ static bool sponsor(const char *n) {
             "claude-code", "agent", "codex-app-server");
 }
 /* Only explicit command shells can confer batch ownership. Recognize
-   hook scripts separately for accounting and npm's rewritten process
-   title only for its narrow noninteractive type-check invocation. */
-enum Launcher { UNKNOWN_PARENT, COMMAND_SHELL, HOOK_SHELL, NPM_CHECK };
+   hook scripts separately to avoid interrupting a running Git transfer. */
+enum Launcher { UNKNOWN_PARENT, COMMAND_SHELL, HOOK_SHELL };
 static enum Launcher terminal_launcher(pid_t pid) {
   static char buf[1048576];
   int mib[] = {CTL_KERN, KERN_PROCARGS2, pid}, ac = 0;
@@ -79,12 +78,6 @@ static enum Launcher terminal_launcher(pid_t pid) {
   for (int i = 0; i < ac && i < 10 && p < end; i++) {
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q) break;
-    static const char npm[] = "npm exec tsc --noEmit";
-    if (!i && !strncmp(p, npm, sizeof(npm) - 1) &&
-        q == p + sizeof(npm) - 1 + strspn(p + sizeof(npm) - 1, " ")) {
-      result = NPM_CHECK;
-      break;
-    }
     if (i == 1 && IS(base(p), "pre-push", "pre-commit") && strchr(p, '/')) {
       result = HOOK_SHELL;
       break;
@@ -103,8 +96,9 @@ static enum Launcher terminal_launcher(pid_t pid) {
 
 /* Follow only the foreground group of a dedicated agent session. Bind
    every hop to its lifetime and recheck it before changing priority or
-   stopping a leaf. Generic runtime parents permit accounting only, since
-   they may own deadlines or live protocols. */
+   stopping a leaf. Git transfers and test deadlines remain protected. */
+static bool protected_name(const char *s);
+static bool system_path(const char *path);
 static uint64_t agent_terminal(const struct proc_bsdinfo *b, bool *wrapped, bool *observe) {
   struct proc_bsdinfo cursor = *b, parent;
   char path[PROC_PIDPATHINFO_MAXSIZE];
@@ -131,13 +125,9 @@ static uint64_t agent_terminal(const struct proc_bsdinfo *b, bool *wrapped, bool
       char self[PROC_PIDPATHINFO_MAXSIZE];
       if (proc_pidpath(getpid(), self, sizeof(self)) <= 0 || !EQ(path, self)) return 0;
       *wrapped = true;
-    } else if (IS(name, "node", "bun", "bun.native", "npm", "pnpm", "yarn")) {
-      // npm exec tsc is a launcher for a finite check. A generic runtime
-      // could own a test timeout, so its descendants are accounting only.
-      if (!(n == 0 && EQ(name, "node") && EQ(b->pbi_comm, "tsc") &&
-            terminal_launcher(parent.pbi_pid) == NPM_CHECK))
-        *observe = true;
-    } else return 0;
+    } else if (protected_name(name) || system_path(path) || HAS(path, ".app/")) {
+      *observe = true;
+    }
     chain[n++] = birthof(&parent);
     cursor = parent;
   }
@@ -168,11 +158,11 @@ static bool system_path(const char *path) {
 static bool interactive_args(int ac, char **av) {
   for (int i = 1; i < ac; i++) {
     const char *a = av[i];
-    if (IS(a, "--watch", "--watchAll", "-w", "--help", "--version", "--stdio", "--lsp", "--serve",
+    if (IS(a, "--hot", "--inspect", "--watch", "--watchAll", "-w", "--help", "--version", "--stdio", "--lsp", "--serve",
            "--daemon", "--inspect-brk", "--ui", "--interactive", "--server", "--repl", "--listen",
            "--agent", "--mcp", "--resume", "--session", "--chat", "--agent-mode", "--continue",
            "--remote-debugging-port", "--headless", "--remote-debugging-pipe") ||
-        HAS(a, "--watch=") || HAS(a, "--inspect-brk=") || HAS(a, "--session-id") ||
+        HAS(a, "--inspect=") || HAS(a, "--watch=") || HAS(a, "--inspect-brk=") || HAS(a, "--session-id") ||
         HAS(a, "--session=") || HAS(a, "--agent=") || HAS(a, "--headless="))
       return true;
     if (i < 4 && (IS(a, "watch", "dev", "server", "serve", "start", "daemon", "app-server", "agent",
@@ -281,144 +271,9 @@ static bool test_command(const char *exe, int ac, char **av) {
       return false;
   return true;
 }
-/* Only fixed labels can cross the optional classifier boundary. */
-static const char *script_label(const char *path) {
-  const char *name = base(path);
-  const char *ext = strrchr(name, '.');
-  bool script = ext && IS(ext, ".py", ".rb", ".js", ".ts", ".cjs", ".mjs", ".mts", ".tsx");
-  bool package = HAS(path, "/node_modules/") || !strncmp(path, "node_modules/", 13) ||
-                 HAS(path, "/site-packages/");
-  if (!script && !package) return NULL;
-  if (HAS(path, "/vitest/") || HAS(path, "/jest/") || HAS(path, "/@jest/") ||
-      HAS(name, ".test.") || HAS(name, ".spec.") || HAS(path, "/__tests__/") ||
-      IS(name, "test.js", "test.ts", "pytest", "test.py"))
-    return "test-script";
-  if (HAS(path, "/typescript/bin/") || HAS(path, "/webpack/") ||
-      IS(name, "build.ts", "build.js", "build.mjs", "build.py", "tsc.js", "compile.js"))
-    return "build-script";
-  if (HAS(path, "/eslint/") || IS(name, "lint.js", "lint.ts", "lint.mjs"))
-    return "lint-script";
-  if (HAS(path, "/playwright/") || HAS(path, "/puppeteer/")) return "automation-script";
-  if (package) return "dependency-script";
-  if (HAS(path, "/scripts/") || !strncmp(path, "scripts/", 8) || HAS(path, "/tools/"))
-    return "project-script";
-  return "script";
-}
-// Only the entry point of a recognized interpreter can provide this
-// additional context. Never inspect script arguments or an option's value.
-static const char *runtime_path(int ac, char **av) {
-  if (ac < 2 || !IS(base(av[0]), "node", "bun", "bun.native", "python", "python3",
-                    "ruby", "deno", "tsx")) return NULL;
-  int i = EQ(av[1], "run") ? 2 : 1;
-  while (i < ac) {
-    if (IS(av[i], "--no-warnings", "--enable-source-maps", "--no-env-file", "-u")) i++;
-    else if (EQ(base(av[0]), "node") && IS(av[i], "--import", "--require", "-r", "--loader") &&
-             i + 1 < ac && av[i + 1][0] != '-') i += 2;
-    else break;
-  }
-  return i < ac && av[i][0] != '-' ? av[i] : NULL;
-}
-static bool script_runner(const char *path) {
-  if (!path) return false;
-  const char *dir = !strncmp(path, "node_modules/", 13) ? path : strstr(path, "/node_modules/");
-  if (!dir) return false;
-  const char *name = base(path);
-  return IS(name, "vite-node", "vite-node.mjs", "tsx", "ts-node") ||
-         HAS(path, "node_modules/tsx/") || HAS(path, "node_modules/ts-node/") ||
-         HAS(path, "node_modules/vite-node/");
-}
-/* Narrower than headless discovery. A generic interpreter or a runner
-   without an explicit script can open a prompt on the terminal. */
-static bool terminal_batch(const char *exe, int ac, char **av) {
-  if (ac < 2 || interactive_args(ac, av)) return false;
-  if (IS(exe, "tsc", "tsgo") && EQ(base(av[0]), exe) && ac == 2 && EQ(av[1], "--noEmit"))
-    return true;
-  if (test_command(exe, ac, av)) {
-    for (int i = 2; i < ac; i++) {
-      const char *arg = av[i];
-      if (arg[0] != '-' || IS(arg, "--isolate", "--coverage", "--bail", "--only",
-                             "--pass-with-no-tests", "--concurrent", "--randomize")) continue;
-      if (IS(arg, "--timeout", "--rerun-each", "--max-concurrency", "--seed")) {
-        if (++i == ac) return false;
-        arg = av[i];
-      } else if (!strncmp(arg, "--timeout=", 10) || !strncmp(arg, "--rerun-each=", 13) ||
-                 !strncmp(arg, "--max-concurrency=", 18) || !strncmp(arg, "--seed=", 7)) {
-        arg = strchr(arg, '=') + 1;
-      } else return false;
-      if (!*arg || strspn(arg, "0123456789") != strlen(arg)) return false;
-    }
-    return true;
-  }
-  if (!EQ(exe, "node") || !EQ(base(av[0]), "node") || !script_runner(av[1]) ||
-      !IS(base(av[1]), "vite-node", "vite-node.mjs", "tsx", "ts-node")) return false;
-  if (EQ(av[ac - 1], "--only") || !strncmp(av[ac - 1], "--only=", 7)) ac--;
-  int i = 2;
-  if (i + 1 < ac && EQ(av[i], "--config") && av[i + 1][0] != '-') i += 2;
-  if (i + 1 != ac || av[i][0] == '-') return false;
-  const char *file = base(av[i]), *ext = strrchr(file, '.');
-  return ext && IS(ext, ".ts", ".js", ".cjs", ".mjs", ".mts", ".tsx") &&
-         !IS(file, "server.js", "server.mjs", "server.ts", "agent.js", "agent.mjs") &&
-         !HAS(file, "watch.") && !HAS(file, "repl.");
-}
-static const char *entry_label(const char *path) {
-  if (!path) return "unknown";
-  const char *name = base(path);
-  if (HAS(path, "node_modules/.bin/")) {
-    if (IS(name, "vitest", "jest", "mocha", "ava")) return "test-runner";
-    if (IS(name, "tsc", "tsgo")) return "type-checker";
-    if (IS(name, "eslint", "prettier", "biome")) return "code-quality";
-    if (IS(name, "vite", "webpack", "esbuild", "rollup")) return "bundler";
-    if (IS(name, "playwright", "puppeteer")) return "browser-tool";
-  }
-  if (HAS(path, "node_modules/vitest/") || HAS(path, "node_modules/jest/") ||
-      HAS(path, "node_modules/@jest/") || HAS(path, "/site-packages/pytest/")) return "test-runner";
-  if (HAS(path, "node_modules/typescript/") || HAS(path, "node_modules/tsgo/"))
-    return IS(name, "tsserver.js", "tsserver") ? "language-service" : "type-checker";
-  if (HAS(path, "node_modules/eslint/") || HAS(path, "node_modules/prettier/")) return "code-quality";
-  if (HAS(path, "node_modules/vite/") || HAS(path, "node_modules/webpack/") ||
-      HAS(path, "node_modules/esbuild/") || HAS(path, "node_modules/rollup/")) return "bundler";
-  if (HAS(path, "node_modules/tinypool/") || HAS(path, "node_modules/piscina/") ||
-      HAS(path, "node_modules/jest-worker/")) return "worker-pool";
-  if (HAS(path, "node_modules/playwright") || HAS(path, "node_modules/puppeteer"))
-    return "browser-tool";
-  if (script_runner(path)) return "script-runner";
-  if (HAS(path, "/bin/") || !strncmp(path, "bin/", 4)) return "command";
-  if (HAS(path, "/dist/") || HAS(path, "/out/")) return "compiled-script";
-  if (HAS(path, "/tests/") || !strncmp(path, "tests/", 6)) return "test-suite";
-  return "unknown";
-}
-static const char *operation(int ac, char **av) {
-  if (ac < 2)
-    return "unknown";
-  int verb = run_index(base(av[0]), ac, av);
-  if (verb) {
-    const char *task = run_task(verb, ac, av);
-    // Only public categories cross the classifier boundary.
-    if (task) {
-      static const char *const actions[] = {"build", "test", "check", "compile", "lint",
-                                            "bundle", "typecheck", "format", "link"};
-      for (size_t i = 0; i < COUNT(actions); i++)
-        if (EQ(task, actions[i])) return actions[i];
-    }
-    if (verb > 1) return "run";
-  }
-  const char *path = runtime_path(ac, av);
-  if (path) {
-    const char *label = script_label(path);
-    if (label) return label;
-  }
-  static const char *const verbs[] = {"build", "test", "check", "compile", "lint", "install",
-                                      "fetch", "clone", "run", "bundle", "typecheck", "format", "link"};
-  for (size_t i = 0; i < COUNT(verbs); i++)
-    if (EQ(av[1], verbs[i]))
-      return verbs[i];
-  if (IS(av[1], "-e", "--eval", "-c") || (ac > 2 && EQ(av[2], "--eval")))
-    return "evaluate";
-  if (ac > 2 && EQ(av[1], "-m"))
-    return IS(av[2], "pytest", "unittest") ? "test" : "module";
-  return "unknown";
-}
-static bool identify(Job *j, const char *path, bool browser) {
+// This reads launch metadata locally. The only output used by the Jev
+// cache is a keyed digest. Arguments are never put into the inbox.
+static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *digest) {
   static char buf[1048576];
   char *av[48];
   int n = 0, ac = 0;
@@ -457,20 +312,13 @@ static bool identify(Job *j, const char *path, bool browser) {
   bool complete = ac == n && ac <= (int)COUNT(av);
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
-  bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
-  if (ok && j->terminalParent) {
-    if (!complete) ok = false;
-    else if (!terminal_batch(j->exe, ac, av)) {
-      // Charge a build helper without giving it terminal control privileges.
-      const char *entry = runtime_path(ac, av);
-      const char *label = entry ? script_label(entry) : NULL;
-      ok = (EQ(j->exe, "node") && label && !script_runner(entry) &&
-            !IS(entry_label(entry), "language-service", "browser-tool")) ||
-           (test_image(j->exe) && ac > 1 && IS(av[1], "lint", "check", "build", "run")) ||
-           IS(j->exe, "esbuild", "tsc", "tsgo", "rustc", "clang", "clang++", "ffmpeg");
-      j->terminalObserve = true;
-    }
+  if (digest) {
+    if (complete && ac > 0) *digest = signature(base(path), ac, av);
+    memset_s(buf, sizeof(buf), 0, len);
+    return complete && ac > 0;
   }
+  bool ok = ac > 0 && !interactive_args(ac, av) && !protected_name(base(av[0]));
+  if (j->terminalParent && (!complete || ac < 2)) j->terminalObserve = true;
   j->testRunner = test_command(j->exe, ac, av);
   j->detachedTest = complete && j->testRunner;
   if (EQ(j->exe, "git")) {
@@ -482,30 +330,25 @@ static bool identify(Job *j, const char *path, bool browser) {
     j->image = tag(path, strlen(path));
     uint64_t shape = signature(j->exe, ac, av);
     j->key = local_key(j->pid, shape);
-    j->operation = operation(ac, av);
-    j->entry = entry_label(runtime_path(ac, av));
     j->completeArgs = complete;
-    j->origin = HAS(path, "/node_modules/") || HAS(path, "/.venv/") ||
-                        HAS(path, "/target/debug/") || HAS(path, "/target/release/") ||
-                        HAS(path, "/.build/") ? "project" :
-                HAS(path, "/Toolchains/") || HAS(path, "/CommandLineTools/") ||
-                        HAS(path, "/.rustup/") || HAS(path, "/.cargo/bin/") ? "toolchain" :
-                HAS(path, "/Homebrew/") || HAS(path, "/homebrew/") ||
-                        HAS(path, "/Cellar/") ? "package" : "standalone";
   }
   memset_s(buf, sizeof(buf), 0, len);
   return ok;
 }
-static bool connected(pid_t pid) {
+static bool identify(Job *j, const char *path, bool browser) {
+  return read_arguments(j, path, browser, NULL);
+}
+static bool socket_state(pid_t pid, bool ifUnknown) {
   struct proc_fdinfo fd[256];
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));
-  if (bytes <= 0 || bytes >= (int)sizeof(fd))
-    return true;
+  if (bytes <= 0) return ifUnknown;
+  if (bytes >= (int)sizeof(fd) && ifUnknown) return true;
   for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
     if (fd[i].proc_fdtype == PROX_FDTYPE_SOCKET && fd[i].proc_fd > 2)
       return true;
   return false;
 }
+static bool connected(pid_t pid) { return socket_state(pid, true); }
 static int cmp(const void *a, const void *b) {
   const Job *x = a, *y = b;
   if (x->birth != y->birth)
