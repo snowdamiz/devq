@@ -41,10 +41,12 @@ struct Worker: Identifiable {
     cores = cpu
     mib = ram
     tree = cols[4] == "tree"
-    let parts = String(cols[6]).components(separatedBy: tree ? "  [" : "  #")
+    let group = tree || cols[4] == "family"
+    let parts = String(cols[6]).components(separatedBy: group ? "  [" : "  #")
     name = parts[0].trimmingCharacters(in: .whitespaces)
-    if tree && parts.count == 2 {
+    if group && parts.count == 2 {
       detail = String(parts[1].dropLast()).replacingOccurrences(of: ", parent ", with: " · via PID ")
+        .replacingOccurrences(of: ", PID ", with: " · PID ")
     } else {
       detail = parts.count > 1 ? "#" + parts[1].replacingOccurrences(of: "  ", with: " · ") : ""
     }
@@ -67,6 +69,20 @@ struct Snapshot {
   var completedPerMinute: Int?
   var jevMode: String?
   var jevScanned: Int?, jevAnswered: Int?, jevWorkers: Int?, jevUncertain: Int?, jevOverflow: Int?
+  var jevBrowsers: Int?
+  struct LiveRoles {
+    let total, reviewed, development, uncertain: Int
+    var protected: Int { reviewed - development - uncertain }
+    var pending: Int { total - reviewed }
+  }
+  var liveRoles: LiveRoles? {
+    guard online, jevMode == "apply" || jevMode == "observe",
+      let total = jevScanned, let reviewed = jevAnswered, let workers = jevWorkers,
+      let browsers = jevBrowsers, let uncertain = jevUncertain,
+      reviewed <= total, uncertain <= reviewed, workers <= reviewed - uncertain,
+      browsers <= reviewed - uncertain - workers else { return nil }
+    return LiveRoles(total: total, reviewed: reviewed, development: workers + browsers, uncertain: uncertain)
+  }
   var jevQueued: Int?, jevProtected: Int?, jevEligible: Int?, jevTimeouts: Int?
   var jevImpactHelp: String {
     guard let eligible = jevEligible, let timeouts = jevTimeouts else {
@@ -148,6 +164,7 @@ struct Snapshot {
       guard let count = Int(metrics[3][i + 2]), count >= 0 else { continue }
       if metrics[3][i + 1] == "scanned" { jevScanned = count }
       if metrics[3][i + 1] == "answered" { jevAnswered = count }
+      if metrics[3][i + 1] == "browsers" { jevBrowsers = count }
       if metrics[3][i + 1] == "workers" { jevWorkers = count }
       if metrics[3][i + 1] == "uncertain" { jevUncertain = count }
       if metrics[3][i + 1] == "overflow" { jevOverflow = count }

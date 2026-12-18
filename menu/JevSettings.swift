@@ -93,28 +93,34 @@ struct JevSettings: View {
 
   private var roles: some View {
     VStack(alignment: .leading, spacing: 12) {
-      heading("Process roles", "square.stack.3d.up")
       HStack {
-        number(status.known, "Reviewed")
-        number(status.pending, "Pending")
-        number(status.tentative, "Low confidence")
-          .help("Development or protected roles below 85% confidence.")
+        heading("Live processes", "square.stack.3d.up")
+        Spacer()
+        if let live = snapshot.liveRoles {
+          Text("\(live.reviewed) of \(live.total) reviewed")
+            .font(Scale.caption).monospacedDigit().foregroundStyle(.secondary)
+        }
       }
-      GeometryReader { bounds in
-        let unit = bounds.size.width / CGFloat(max(1, status.known))
-        HStack(spacing: 0) {
-          Theme.accent.frame(width: unit * CGFloat(status.development))
-          Color.teal.frame(width: unit * CGFloat(status.protected))
-          Color.secondary.opacity(0.45).frame(maxWidth: .infinity)
-        }.clipShape(Capsule())
-      }.frame(height: 6).accessibilityHidden(true)
-      HStack(spacing: 4) {
-        category(status.development, "development", Theme.accent)
-        Spacer(minLength: 0)
-        category(status.protected, "protected", .teal)
-        Spacer(minLength: 0)
-        category(status.uncertain, "uncertain", .secondary)
-      }.lineLimit(1).minimumScaleFactor(0.86)
+      if let live = snapshot.liveRoles {
+        GeometryReader { bounds in
+          let unit = bounds.size.width / CGFloat(max(1, live.reviewed))
+          HStack(spacing: 0) {
+            Theme.accent.frame(width: unit * CGFloat(live.development))
+            Color.teal.frame(width: unit * CGFloat(live.protected))
+            Color.secondary.opacity(0.45).frame(maxWidth: .infinity)
+          }.clipShape(Capsule())
+        }.frame(height: 6).accessibilityHidden(true)
+        HStack(spacing: 4) {
+          category(live.development, "development", Theme.accent)
+          Spacer(minLength: 0)
+          category(live.protected, "protected", .teal)
+          Spacer(minLength: 0)
+          category(live.uncertain, "uncertain", .secondary)
+        }.lineLimit(1).minimumScaleFactor(0.86)
+          .help("Reviewed processes only. \(live.pending) awaiting a role, \(snapshot.jevOverflow ?? 0) beyond capacity.")
+      } else {
+        Text("Live roles unavailable").font(Scale.callout).foregroundStyle(.secondary)
+      }
     }.padding(14).modifier(Surface())
   }
 
@@ -131,13 +137,7 @@ struct JevSettings: View {
           Text("Observing only").foregroundStyle(.secondary)
         }
       }
-      if snapshot.online, let scanned = snapshot.jevScanned, let answered = snapshot.jevAnswered,
-         let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
-        HStack {
-          Text("Live processes").foregroundStyle(.secondary)
-          Spacer()
-          Text("\(answered) of \(scanned) reviewed").monospacedDigit()
-        }.help("\(snapshot.jevWorkers ?? 0) development workers, \(snapshot.jevUncertain ?? 0) unresolved, \(snapshot.jevOverflow ?? 0) beyond capacity. Includes cached answers.")
+      if snapshot.online, let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
         HStack {
           Text("Since start").foregroundStyle(.secondary)
           Spacer()
@@ -157,6 +157,14 @@ struct JevSettings: View {
 
   private var usage: some View {
     VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        heading("Cached patterns", "archivebox")
+        Spacer()
+        Text("\(status.known.formatted()) saved · \(status.pending) pending")
+          .monospacedDigit().foregroundStyle(.secondary)
+      }.font(Scale.callout)
+        .help("Includes exited processes and repeated inputs. \(status.tentative) saved roles below 85% confidence.")
+      Hairline()
       heading("Usage today", "chart.bar")
       HStack {
         number(status.calls, "Calls")
@@ -169,7 +177,7 @@ struct JevSettings: View {
   private var setup: some View {
     VStack(alignment: .leading, spacing: 12) {
       heading("Classify all processes", "square.stack.3d.up")
-      Text("TypeSafe receives executable and parent names and structural details for processes on this account.")
+      Text("TypeSafe receives process, launcher, script and task names, option names, ancestry, helper and activity signals.")
         .font(Scale.callout).foregroundStyle(.secondary)
       Hairline()
       HStack {
@@ -209,7 +217,7 @@ struct JevSettings: View {
         Hairline()
         HStack {
           Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
-            .help("TypeSafe receives process names and structural signals. Paths, commands, PIDs and resource usage stay local.")
+            .help("TypeSafe can see process and script names, task and option names, relatives and activity flags. Full paths and environment values stay local.")
             .font(Scale.callout).foregroundStyle(Theme.accent)
           Spacer()
           if status.enabled {

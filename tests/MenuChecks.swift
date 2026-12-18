@@ -27,6 +27,10 @@ import Foundation
     precondition(placement.hasDetached(at: CGPoint(x: -695, y: 456)))
     precondition(placement.hasDetached(at: primary.origin))
     print("PASS initial positioning and rounding stay attached while a real move detaches")
+    let group = Worker("112  accounted  1.14  876  family  0M  node  [2 processes, PID 112]")!
+    precondition(group.mib == 876 && group.cores == 1.14 && group.name == "node" && !group.tree)
+    precondition(group.detail == "2 processes · PID 112")
+    print("PASS observed command and helper form a single non-browser row")
     let input = """
       DevQ 2  2026-01-01 12:34:00 UTC   8 CPUs, 16.0 GiB RAM
       CPU 93.7%   Load 13.00   Swap I/O 0.2 MiB/s   Swap used 1.9 GiB   Wake delay 2.8 ms   VM pressure 1
@@ -50,6 +54,18 @@ import Foundation
     precondition(impact.jevEligible == 12 && impact.jevWorkers == 0 && impact.jevOverflow == 1 &&
       impact.jevUncertain == 0 && impact.jevTimeouts == 3 && impact.jevImpactHelp.contains("12 workers"))
     print("PASS Jev classification counts distinguish zero from an older controller")
+    let live = Snapshot(input.replacingOccurrences(of: "Released 0", with:
+      "Released 7   Jev mode apply   Jev scanned 520   Jev answered 519   Jev workers 6" +
+      "   Jev browsers 1   Jev uncertain 16   Jev protected 1502"))
+    precondition(live.liveRoles?.development == 7 && live.liveRoles?.protected == 496)
+    precondition(live.liveRoles?.pending == 1 && live.liveRoles?.uncertain == 16)
+    var unavailable = live
+    unavailable.online = false
+    precondition(unavailable.liveRoles == nil && impact.liveRoles == nil)
+    unavailable = live
+    unavailable.jevAnswered = 700
+    precondition(unavailable.liveRoles == nil)
+    print("PASS live roles include automated browsers and exclude cached and cumulative counts")
     func rate(_ text: String) -> Int? {
       Snapshot(input.replacingOccurrences(of: "Released 0", with: "Released 7   Completed/min \(text)")).completedPerMinute
     }

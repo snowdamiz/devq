@@ -17,6 +17,7 @@ struct JevBook: Codable {
     }
   }
   var revision: String? = JevAPI.revision
+  var contextRevision: String? = JevAPI.contextRevision
   var entries = [String: Entry]()
   var day = 0, attempts = 0, tokens = 0
   static let capacity = 4096
@@ -106,13 +107,15 @@ actor JevLearning {
     if exists(name) { try FileManager.default.removeItem(at: file(name)) }
   }
   private func loadBook(_ now: Int) throws {
-    struct Usage: Decodable { let day, attempts, tokens: Int; let revision: String? }
+    struct Usage: Decodable { let day, attempts, tokens: Int; let revision, contextRevision: String? }
     let source = ["purpose-v4.json", "purpose-v3.json", "purpose-v2.json", "v1.json"].first(where: exists)
     if let source {
       let data = try Data(contentsOf: file(source))
       let usage = try JSONDecoder().decode(Usage.self, from: data)
-      if source == "purpose-v4.json", usage.revision == JevAPI.revision {
+      if source == "purpose-v4.json", usage.revision == JevAPI.revision,
+         usage.contextRevision == nil || usage.contextRevision == JevAPI.contextRevision {
         book = try JSONDecoder().decode(JevBook.self, from: data)
+        book.contextRevision = JevAPI.contextRevision
       } else {
         // Retain daily usage. Only reclassify a pattern when it recurs.
         try remove("apply-v4")
@@ -198,6 +201,7 @@ actor JevLearning {
       do {
         book.tokens += result.tokens
         try saveBook()
+        try Data().write(to: file("context-v1"), options: .atomic)
         try Data().write(to: file("enabled-v4"), options: .atomic)
       } catch {
         try? deleteKey()
@@ -234,6 +238,7 @@ actor JevLearning {
     liveTurns = 0
     do {
       try remove("enabled-v4")
+      try remove("context-v1")
       try remove("enabled")
       try remove("apply-v3")
       try remove("inbox-v3")
@@ -252,7 +257,8 @@ actor JevLearning {
   private func readInbox() -> [(String, JevState, Bool)]? {
     guard let data = try? Data(contentsOf: file("inbox-v4")) else { return nil }
     let text = String(decoding: data, as: UTF8.self)
-    return text.split(separator: "\n").compactMap(JevState.parse)
+    let expanded = exists("context-v1")
+    return text.split(separator: "\n").compactMap(JevState.parse).filter { expanded || $0.1.context == nil }
   }
 
   // Only entries returned by Jev count as known. Never read DevQ's patterns file.
@@ -290,7 +296,7 @@ actor JevLearning {
       status.message = "Watching all processes"
       return snapshot()
     }
-    // Only names and structural facts are sent. Keep independent cache keys
+    // Keep independent cache keys
     // even when multiple pending patterns would send the exact same request.
     let group = order.filter { pending[$0] == state }
     let current = generation
@@ -305,6 +311,11 @@ actor JevLearning {
       }
       var answer: JevResult?
       if passive == nil {
+        guard state.context == nil || exists("context-v1") else {
+          order.removeAll { pending[$0]?.context != nil }
+          pending = pending.filter { $0.value.context == nil }
+          return snapshot()
+        }
         try recordAttempt()
         answer = try await classify(state, key)
         guard generation == current, exists("enabled-v4") else { return snapshot() }

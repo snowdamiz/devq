@@ -4,10 +4,12 @@ typedef struct {
   uint64_t key;
   double last, first;
   char executable[256], parent[256], flags[6];
+  LaunchFacts launch;
+  char ancestor[256], child[256], activity[4];
 } JevSample;
 typedef struct {
   uint64_t key, birth, image;
-  pid_t parent;
+  pid_t parent, helper;
   char comm[MAXCOMLEN + 1];
   double seen;
 } JevIdentity;
@@ -20,10 +22,10 @@ typedef struct {
 } JevRole;
 static JevSample samples[MAXP];
 static JevRole roles[MAXP];
-static int sampleCount, roleCount, jevScanned, jevAnswered, jevWorkers, jevUncertain, jevOverflow;
+static int sampleCount, roleCount, jevScanned, jevAnswered, jevWorkers, jevBrowsers, jevUncertain, jevOverflow;
 static unsigned long jevQueued, jevExcluded, jevEligible, jevTimeouts;
 static ino_t roleFile;
-static bool jevEnabled, jevApply, jevPublishing;
+static bool jevEnabled, jevApply, jevPublishing, jevContext;
 static double jevLastScan;
 
 static int role_order(const void *a, const void *b) {
@@ -79,6 +81,7 @@ static bool role_allows(enum Scope launch, JevRole role) {
 }
 static void jev_refresh(Meter m) {
   jevEnabled = !access("jev-enabled-v4", F_OK);
+  jevContext = jevEnabled && !access("jev-context-v1", F_OK);
   jevApply = jevEnabled && !m.manual && !access("jev-apply-v4", F_OK);
   jevPublishing = jevEnabled && (!jevLastScan || now - jevLastScan >= 1);
   if (!jevEnabled) {
@@ -88,7 +91,7 @@ static void jev_refresh(Meter m) {
     }
     jevLastScan = 0;
     sampleCount = roleCount = roleFile = 0;
-    jevScanned = jevAnswered = jevWorkers = jevUncertain = jevOverflow = 0;
+    jevScanned = jevAnswered = jevWorkers = jevBrowsers = jevUncertain = jevOverflow = 0;
   } else {
     read_roles();
     if (jevPublishing) {
@@ -108,10 +111,14 @@ static void basename_only(char out[256], const char *path) {
 
 static uint64_t jev_key(const JevSample *sample, uint64_t image, uint64_t parent, uint64_t shape) {
   uint64_t atoms[] = {4, image, parent, shape, tag(sample->flags, 5)};
-  return tag(atoms, sizeof(atoms));
+  if (!sample->activity[0]) return tag(atoms, sizeof(atoms));
+  uint64_t extended[] = {1, tag(atoms, sizeof(atoms)), tag(&sample->launch, sizeof(sample->launch)),
+                         tag(sample->ancestor, strlen(sample->ancestor)),
+                         tag(sample->child, strlen(sample->child)), tag(sample->activity, 3)};
+  return tag(extended, sizeof(extended));
 }
 
-// Group identical launches locally. No PID, path, digest or argument is
+// Group identical launches locally. No PID, full path or digest is
 // part of a provider request. Keep short-lived observations across polls.
 static bool remember(JevSample s) {
   for (int i = 0; i < sampleCount; i++) {
@@ -134,13 +141,14 @@ static bool remember(JevSample s) {
 }
 static void jev_scan(void) {
   if (!jevEnabled) return;
-  static bool children[COUNT(pidmap)];
+  static pid_t children[COUNT(pidmap)];
   memset(children, 0, sizeof(children));
   for (unsigned i = 0; i < count; i++) {
     unsigned pp = procs[i].kp_eproc.e_ppid;
-    if (pp < COUNT(children)) children[pp] = true;
+    if (pp < COUNT(children) && procs[i].kp_proc.p_stat != SZOMB)
+      children[pp] = children[pp] ? -1 : procs[i].kp_proc.p_pid;
   }
-  jevScanned = jevAnswered = jevWorkers = jevUncertain = jevOverflow = 0;
+  jevScanned = jevAnswered = jevWorkers = jevBrowsers = jevUncertain = jevOverflow = 0;
   for (unsigned i = 0; i < count; i++) {
     struct kinfo_proc *p = procs + i;
     pid_t pid = p->kp_proc.p_pid, pp = p->kp_eproc.e_ppid;
@@ -170,9 +178,32 @@ static void jev_scan(void) {
       // Keep different CLI tasks isolated even if the public names agree.
       // Opaque processes are still included with the available metadata.
       uint64_t shape = 0;
-      if (havePath && !bundle && !system_path(path) && !protected_name(base(path))) {
+      if (havePath && !bundle && !system_path(path) && (jevContext || !protected_name(base(path)))) {
         Job local = {.pid = pid};
-        if (read_arguments(&local, path, false, &shape)) shape = local_key(pid, shape);
+        bool complete = read_arguments(&local, path, false, &shape, jevContext ? &sample.launch : NULL);
+        shape = complete && !protected_name(base(path)) ? local_key(pid, shape) : 0;
+      }
+      id->helper = 0;
+      LaunchFacts *facts = &sample.launch;
+      if (facts->launcher[0] || facts->script[0] || facts->task[0]) {
+        char related[PROC_PIDPATHINFO_MAXSIZE];
+        struct kinfo_proc *father = lookup(pp);
+        pid_t gp = father ? father->kp_eproc.e_ppid : 0;
+        if (gp > 1 && lookup(gp) && proc_pidpath(gp, related, sizeof(related)) > 0)
+          basename_only(sample.ancestor, related);
+        pid_t child = (unsigned)pid < COUNT(children) ? children[pid] : 0;
+        if (child > 1 && proc_pidpath(child, related, sizeof(related)) > 0) {
+          basename_only(sample.child, related);
+          id->helper = child;
+        }
+        // Peak activity is stable for the life of a parent. Do not change
+        // the admission key of a leaf as it ramps up or gets held.
+        Job *prior = child ? find(jobs, nj, pid) : NULL;
+        if (prior && (prior->birth != birth || prior->ppid != pp ||
+                      prior->image != tag(path, strlen(path)))) prior = NULL;
+        sample.activity[0] = facts->persistent ? '1' : '0';
+        sample.activity[1] = prior && prior->peakCPU >= .5 ? '1' : '0';
+        sample.activity[2] = prior && prior->peakMem >= ramMiB / 64 ? '1' : '0';
       }
       id->image = havePath ? tag(path, strlen(path)) : 0;
       sample.key = jev_key(&sample, id->image, tag(parent, strlen(parent)), shape);
@@ -188,6 +219,7 @@ static void jev_scan(void) {
       jevAnswered++;
       if (role.kind == 'u') jevUncertain++;
       if (worker_role(role)) jevWorkers++;
+      if (role.kind == 'a') jevBrowsers++;
     }
   }
 }
@@ -198,8 +230,13 @@ static void jev_publish(void) {
   if (!f) return;
   for (int i = 0; i < sampleCount; i++) {
     JevSample *s = samples + i;
-    fprintf(f, "%016llx\t%s\t%s\t%s\t%d\n", s->key, s->executable, s->parent,
+    if (s->activity[0] && !jevContext) continue;
+    fprintf(f, "%016llx\t%s\t%s\t%s\t%d", s->key, s->executable, s->parent,
             s->flags, s->first > booted + .1 && now - s->first < 4 && s->last == now);
+    if (s->activity[0])
+      fprintf(f, "\t%s\t%s\t%s\t%s\t%s\t%s\t%s", s->launch.launcher, s->launch.script,
+              s->launch.task, s->launch.options, s->child, s->ancestor, s->activity);
+    fputc('\n', f);
   }
   bool ok = !ferror(f);
   if (!fclose(f) && ok)
@@ -233,7 +270,14 @@ static void jev_decide(Job *j) {
   JevRole role = role_for(key);
   // Existing and timed-out processes can be reattributed for display,
   // but a late answer can never grant them admission privileges.
+  if (j->roleExcluded && j->roleKey != key && worker_role(role) && role.score >= 700 &&
+      j->wasParent && key && jevIds[j->pid].helper) {
+    j->roleExcluded = false;
+    j->guarded = j->priorityOnly = true;
+    j->eligible = j->learnable = false;
+  }
   if (role.kind && strchr("ipo", role.kind) && role.score >= 700) {
+    j->roleKey = key;
     j->roleExcluded = true;
     j->learnable = false;
   }

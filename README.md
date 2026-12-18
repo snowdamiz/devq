@@ -18,7 +18,7 @@ DevQ starts at login. Click **Q** in the menu bar to see what’s running. Drag 
 - **Jobs** groups automated browsers with their helpers. **Other** shows busy apps and services.
 - **Waiting** shows why a job paused and how long it’s been waiting.
 - Click **Automatic** and choose **Manual** to set your own limits.
-- Optional [Jev roles](docs/README.md#jev-roles) sends process and parent names to TypeSafe to classify work across your account. DevQ controls scheduling locally.
+- Optional [Jev roles](docs/README.md#jev-roles) sends process names and launch context to TypeSafe to classify work across your account. DevQ controls scheduling locally.
 
 <p align="center">
   <img src="docs/menu.png" width="270" alt="DevQ showing Mac CPU usage and three jobs with sample data">

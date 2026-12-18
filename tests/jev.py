@@ -164,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
     (state / "jev-apply-v4").touch()
     (state / "profiles").write_text("node 120 1\nbun 120 1\ntsc 120 1\n")
     (state / "meter").write_text("2 0 1 4 .65")
-    for name in ("node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome", "fresh-viewer"):
+    for name in ("esbuild", "node", "bun", "devq-agent", "terminal-host", "tsc", "git", "chrome", "fresh-viewer"):
         shutil.copy2(root / "build/worker", state / name)
     parents = []
     auto_roles = True
@@ -176,9 +176,11 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         parents.append(p)
         return int(p.stdout.readline())
 
-    script = ("node_modules/.bin/vite-node", "--config", "private.mjs", "private.ts")
+    script = ("node_modules/.bin/vite-node", "--config", "private.mjs", "example.ts")
     daemon = None
     try:
+        (state / "jev-context-v1").touch()
+        family = terminal("node_modules/.bin/vite-node", ".audit/check.ts", "--fixture-helper")
         prior = terminal(*script)
         daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
         wait(lambda: "Jev mode apply" in status())
@@ -202,6 +204,13 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         assert f"{wrapped}  waiting" in status()
         wait(lambda: any(l.split("\t")[1:3] == ["node", "devqd-lab"] for l in lines()))
         assert "private" not in inbox.read_text()
+        assert any(l.split("\t")[5:9] == ["vite-node", "example.ts", "", "--config"] for l in lines())
+        wait(lambda: any(l.split("\t")[5:10] == ["vite-node", "check.ts", "", "--fixture-helper", "esbuild"]
+                         for l in lines()))
+        wait(lambda: any(f"{family}  accounted" in row and "family" in row and "2 processes" in row
+                         for row in status().splitlines()))
+        assert "node_modules" not in inbox.read_text() and ".audit" not in inbox.read_text()
+        print("PASS one observed script family with a real direct helper and two independent Jev roles")
         print("PASS wrapped and direct terminal launches reach Jev and report their queued child")
         assert f"{prior}  accounted" in status() and "Waiting 3 " in status()
         assert all(f"{pid}  " not in status() for pid in excluded)

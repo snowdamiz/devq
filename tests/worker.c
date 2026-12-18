@@ -11,6 +11,16 @@
 #include <util.h>
 
 int main(int argc, char **argv) {
+  if (argc == 4 && !strcmp(argv[3], "--fixture-helper")) {
+    pid_t child = fork();
+    if (child < 0) return 6;
+    if (!child) {
+      execl("./esbuild", "esbuild", "idle", NULL);
+      _exit(7);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child ? 0 : 9;
+  }
   if (argc >= 3 && (!strcmp(argv[1], "relay") || !strcmp(argv[1], "detached-gate"))) {
     pid_t child = fork();
     if (child < 0) return 6;

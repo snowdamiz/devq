@@ -819,7 +819,46 @@ static void test_roles(void) {
   puts("PASS private paths and control characters stay out of the classification feed");
 }
 
+static void test_jev_context(void) {
+  char *entry[] = {"node", "/repo/node_modules/.bin/vite-node", ".audit/check.ts",
+                   "--config=private", "--token", "private.ts", "--watch"};
+  LaunchFacts facts = {0};
+  launch_facts(&facts, COUNT(entry), entry);
+  assert(EQ(facts.launcher, "vite-node") && EQ(facts.script, "check.ts") && facts.persistent);
+  assert(EQ(facts.options, "--config --watch"));
+  char *invalid[] = {"tool", "--arg=/repo/node_modules/.bin/other", "/home/test.py"};
+  facts = (LaunchFacts){0};
+  launch_facts(&facts, COUNT(invalid), invalid);
+  assert(!*facts.launcher && !*facts.script && !*facts.task);
+  char *module[] = {"python", "-m", "pytest", "-k", "private"};
+  launch_facts(&facts, COUNT(module), module);
+  assert(EQ(facts.task, "pytest") && !*facts.script);
+  JevSample sample = {.launch = facts, .activity = "000"};
+  uint64_t key = jev_key(&sample, 1, 2, 3);
+  strlcpy(sample.child, "helper", sizeof(sample.child));
+  assert(key != jev_key(&sample, 1, 2, 3));
+  puts("PASS structured entry points separate helpers and discard paths and option values");
+  Job j = {.pid = 2, .birth = 3, .image = 4, .ppid = 5, .wasParent = true, .guarded = true};
+  jevApply = true;
+  jevIds[2] = (JevIdentity){.key = 10, .seen = now, .birth = 3, .image = 4, .parent = 5};
+  roles[0] = (JevRole){.key = 10, .kind = 'p', .score = 970, .until = time(NULL) + 60};
+  roleCount = 1;
+  jev_decide(&j);
+  assert(j.roleExcluded && !display_job(&j));
+  roles[0].kind = 'b';
+  jev_decide(&j);
+  assert(j.roleExcluded);
+  jevIds[2].helper = 6;
+  roles[0].key = jevIds[2].key = 11;
+  jev_decide(&j);
+  assert(!j.roleExcluded && display_job(&j) && j.guarded && !j.eligible && !j.rolePromoted);
+  jevApply = false;
+  jevIds[2] = (JevIdentity){0};
+  roleCount = 0;
+  puts("PASS changed helper context can correct accounting without granting scheduling authority");
+}
 int main(void) {
+  test_jev_context();
   hardware();
   assert(tickSeconds > 0);
   uint64_t second = (uint64_t)(1 / tickSeconds);

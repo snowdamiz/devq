@@ -273,7 +273,64 @@ static bool test_command(const char *exe, int ac, char **av) {
 }
 // This reads launch metadata locally. The only output used by the Jev
 // cache is a keyed digest. Arguments are never put into the inbox.
-static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *digest) {
+// Command structure for Jev. This parser never assigns a role. Only take
+// names from entry-point positions, never from arbitrary option values.
+typedef struct {
+  char launcher[64], script[96], task[64], options[128];
+  bool persistent;
+} LaunchFacts;
+static bool simple_name(const char *s, size_t capacity) {
+  return isalpha((unsigned char)*s) && strlen(s) < capacity &&
+         strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == strlen(s);
+}
+static void launch_facts(LaunchFacts *f, int ac, char **av) {
+  if (ac < 2) return;
+  int i = 1;
+  const char *bin = "node_modules/.bin/";
+  const char *at = strstr(av[i], bin);
+  if (at && (at == av[i] || at[-1] == '/') && !strpbrk(av[i], "=:") && av[i][0] != '-' &&
+      simple_name(at + strlen(bin), sizeof(f->launcher))) {
+    strlcpy(f->launcher, base(av[i]), sizeof(f->launcher));
+    i++;
+  }
+  // Skip known option layouts, keeping the name but never the config path.
+  while (i < ac) {
+    if (task_switch(av[i]) || !strncmp(av[i], "--config=", 9)) i++;
+    else if (EQ(av[i], "--config") && i + 1 < ac) i += 2;
+    else break;
+  }
+  bool verb = i < ac && IS(av[i], "run", "exec", "-m");
+  if (verb) i++;
+  if (i < ac && av[i][0] != '-' && !strpbrk(av[i], "=:")) {
+    const char *name = base(av[i]), *dot = strrchr(name, '.');
+    if (dot && simple_name(name, sizeof(f->script)) &&
+        IS(dot, ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".cjs", ".mjs", ".py", ".rb",
+           ".php", ".lua", ".sh", ".bash", ".zsh", ".swift", ".pl", ".exs", ".jar", ".go", ".r", ".R"))
+      strlcpy(f->script, name, sizeof(f->script));
+    else if (verb && simple_name(av[i], sizeof(f->task)))
+      strlcpy(f->task, av[i], sizeof(f->task));
+  }
+  if (verb && f->launcher[0] && !f->script[0] && !f->task[0])
+    strlcpy(f->task, av[i - 1], sizeof(f->task));
+  if (!f->launcher[0] && !f->script[0] && !f->task[0]) return;
+  f->persistent = interactive_args(ac, av);
+  for (int k = 1; k < ac; k++) {
+    const char *arg = av[k];
+    if (IS(arg, "--", "--eval", "-e", "-c")) break;
+    if (strncmp(arg, "--", 2)) continue;
+    size_t n = strcspn(arg, "=");
+    if (n < 3 || n > 40 || n + strlen(f->options) + 2 > sizeof(f->options)) continue;
+    char flag[41];
+    memcpy(flag, arg, n);
+    flag[n] = 0;
+    if (!simple_name(flag + 2, sizeof(flag)) || strcasestr(flag, "token") ||
+        strcasestr(flag, "key") || strcasestr(flag, "password") || strcasestr(flag, "secret") ||
+        strcasestr(flag, "auth")) continue;
+    if (f->options[0]) strlcat(f->options, " ", sizeof(f->options));
+    strlcat(f->options, flag, sizeof(f->options));
+  }
+}
+static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *digest, LaunchFacts *facts) {
   static char buf[1048576];
   char *av[48];
   int n = 0, ac = 0;
@@ -313,6 +370,7 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
   if (ac > (int)COUNT(av))
     ac = (int)COUNT(av);
   if (digest) {
+    if (facts && complete) launch_facts(facts, ac, av);
     if (complete && ac > 0) *digest = signature(base(path), ac, av);
     memset_s(buf, sizeof(buf), 0, len);
     return complete && ac > 0;
@@ -336,7 +394,7 @@ static bool read_arguments(Job *j, const char *path, bool browser, uint64_t *dig
   return ok;
 }
 static bool identify(Job *j, const char *path, bool browser) {
-  return read_arguments(j, path, browser, NULL);
+  return read_arguments(j, path, browser, NULL, NULL);
 }
 static bool socket_state(pid_t pid, bool ifUnknown) {
   struct proc_fdinfo fd[256];

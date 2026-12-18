@@ -123,16 +123,40 @@ static const char *protection(Meter m) {
     return "lid";
   return m.cause == COOLING ? "cooling" : "none";
 }
+// Combine a structured command with its sole attached, observed helper
+// for presentation. Scheduling and resource accounting remain per PID.
+static void group_helpers(int *links) {
+  for (int i = 0; i < nj; i++) links[i] = 0;
+  if (!jevApply || !jevContext) return;
+  for (int i = 0; i < nj; i++) {
+    Job *parent = jobs + i;
+    if (!parent->wasParent || !parent->guarded || parent->held || parent->roleExcluded) continue;
+    uint64_t key = observed_key(parent);
+    if (!key || !jevIds[parent->pid].helper) continue;
+    Job *child = find(jobs, nj, jevIds[parent->pid].helper);
+    if (!child || child->ppid != parent->pid || child->sessionLeader || child->wasParent ||
+        child->roleExcluded || child->held || child->managed || child->eligible ||
+        (!parent->material && !child->material)) continue;
+    JevRole a = role_for(key), b = role_for(observed_key(child));
+    if (!worker_role(a) || !worker_role(b) || a.score < 700 || b.score < 700) continue;
+    links[i] = (int)(child - jobs) + 1;
+    links[child - jobs] = -1;
+  }
+}
 static void status(FILE *out, Meter m) {
+  int links[MAXJ];
+  group_helpers(links);
   time_t t = time(NULL);
   char when[64];
   strftime(when, sizeof(when), "%F %T %Z", localtime(&t));
   int waiting = nWaiting, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held || !display_job(j))
+    if (links[i] < 0 || j->held || !display_job(j))
       continue;
-    if (j->observing)
+    if (links[i] > 0)
+      guard++;
+    else if (j->observing)
       watch++;
     else if (!j->material)
       light++;
@@ -182,11 +206,11 @@ static void status(FILE *out, Meter m) {
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   "
-          "Jev mode %s   Jev scanned %d   Jev answered %d   Jev workers %d   Jev uncertain %d   "
+          "Jev mode %s   Jev scanned %d   Jev answered %d   Jev workers %d   Jev browsers %d   Jev uncertain %d   "
           "Jev overflow %d   Jev queued %lu   Jev protected %lu   Jev eligible %lu   "
           "Jev timeouts %lu   Completed/min %u\n",
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes,
-          jevApply ? "apply" : jevEnabled ? "observe" : "off", jevScanned, jevAnswered, jevWorkers,
+          jevApply ? "apply" : jevEnabled ? "observe" : "off", jevScanned, jevAnswered, jevWorkers, jevBrowsers,
           jevUncertain, jevOverflow, jevQueued, jevExcluded, jevEligible, jevTimeouts,
           completed_minute(completion_second(), 0));
   fprintf(out,
@@ -205,7 +229,13 @@ static void status(FILE *out, Meter m) {
   }
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->held || !display_job(j) || (!dry && !j->material && !j->observing))
+    if (links[i] > 0) {
+      Job *child = jobs + links[i] - 1;
+      fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6dM  %s  [2 processes, PID %d]\n",
+              j->pid, "accounted", j->cpu + child->cpu, j->mem + child->mem, "family", 0, j->exe, j->pid);
+      continue;
+    }
+    if (links[i] < 0 || j->held || !display_job(j) || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
             j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);

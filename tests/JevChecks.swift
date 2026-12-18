@@ -49,7 +49,18 @@ struct JevChecks {
     }
     let cached = await menu().start()
     precondition(cached.known == 2 && cached.protected == 2)
+    let marker = data.appendingPathComponent("jev-context-v1")
+    try fs.removeItem(at: marker)
+    let row = "3333333333333333\tnode\tparent\t00100\t1\tvite-node\tcheck.ts\t\t\tesbuild\tbash\t000"
+    try Data(row.utf8).write(to: inbox)
+    let basic = await reopened.tick()
+    precondition(basic.calls == 2 && basic.pending == 0)
+    try Data().write(to: marker)
+    let detailed = await reopened.tick()
+    precondition(detailed.calls == 3 && detailed.known == 3)
     let disconnect = await reopened.disconnect()
+    precondition(!fs.fileExists(atPath: marker.path))
+    print("PASS additional context requires separate permission and is revoked on disconnect")
     precondition(!disconnect.enabled && !fs.fileExists(atPath: file.path))
     print("PASS private file persists across restarts, shares protective answers and is removed on disconnect")
     try secret.save("first")
@@ -98,7 +109,25 @@ struct JevChecks {
     let questions = json["questions"] as! [String: [String: Any]]
     precondition(questions["purpose"]?["type"] as? String == "choice")
     precondition((try? JevAPI.request(state, key: "bad\nkey")) == nil)
-    print("PASS only executable and parent basenames and five booleans in Jev request, bearer stays in header")
+    print("PASS basic Jev requests contain names and five booleans, bearer stays in header")
+
+    let detailed = "\(id)\tnode\tbash\t10110\t1\tvite-node\tcheck.ts\t\t--run\tesbuild\tzsh\t010"
+    let context = JevState.parse(Substring(detailed))!.1
+    let rich = try JevAPI.request(context, key: "fixture-value")
+    let payload = try JSONSerialization.jsonObject(with: rich.httpBody!) as! [String: Any]
+    let data = (payload["state"] as! [String: Any])["context"] as! [String: Any]
+    precondition(data["command"] as? String == "vite-node check.ts --run" &&
+      data["childExecutable"] as? String == "esbuild" && data["cpuBusy"] as? Bool == true &&
+      data["scriptExtension"] as? String == "ts" && data["ancestor"] as? String == "zsh")
+    for (a, b) in [("check.ts", "next.ts"), ("010", "110"), ("esbuild", "child")] {
+      let variant = JevState.parse(Substring(detailed.replacingOccurrences(of: a, with: b)))!.1
+      precondition(variant.fingerprint != context.fingerprint)
+    }
+    for s in ["--run=value", "--run /path", "run", "--x:y"] {
+      precondition(JevState.parse(Substring(detailed.replacingOccurrences(of: "--run", with: s))) == nil)
+    }
+    precondition(JevState.parse(Substring(detailed.replacingOccurrences(of: "check.ts", with: "../check.ts"))) == nil)
+    print("PASS validated context reaches the request and separates worker, watch and helper decisions")
 
     let raw = """
       {"model":"jev-1.16.0","usage":{"input_tokens":190,"output_tokens":8},
