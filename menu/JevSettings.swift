@@ -4,7 +4,7 @@ import SwiftUI
 final class JevController: ObservableObject {
   @Published private(set) var status = JevStatus()
   @Published private(set) var saving = false
-  private let worker = JevLearning(directory: Local.directory, lanes: 4)
+  private let worker = JevLearning(directory: Local.directory, lanes: JevLearning.maximumReviews)
   private var timer: Timer?
   private var revision = 0
   private var active = [UUID: Task<Void, Never>]()
@@ -19,7 +19,7 @@ final class JevController: ObservableObject {
   private func schedule() {
     timer?.invalidate()
     guard status.enabled else { return }
-    let refresh = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+    let refresh = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in
       self?.poll()
     }
     refresh.tolerance = 0.02
@@ -28,7 +28,7 @@ final class JevController: ObservableObject {
   }
 
   private func poll() {
-    guard active.count < 4 else { return }
+    guard active.count < JevLearning.maximumReviews else { return }
     let stamp = revision, id = UUID()
     active[id] = Task { @MainActor in
       defer { active.removeValue(forKey: id) }

@@ -45,6 +45,39 @@ private actor ProviderGate {
 
 @main
 struct JevChecks {
+  static func testIsolation(_ root: URL) async throws {
+    let dir = root.appendingPathComponent("backoff")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    try Data().write(to: dir.appendingPathComponent("jev-enabled-v4"))
+    let client = JevLearning(directory: dir, lanes: JevLearning.maximumReviews, classify: { state, _ in
+      if state.executable == "invalid" { throw JevError.format }
+      if state.executable == "limit" { throw JevError.busy }
+      return JevResult(kind: .other, confidence: 0.96, tokens: 12)
+    }, readKey: { "fixture" })
+    _ = await client.start()
+    func feed(_ names: [String]) throws {
+      let rows = names.enumerated().map { index, name in
+        "\(String(format: "%016x", index + 1))\t\(name)\tparent\t00000\t1"
+      }
+      try Data(rows.joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("jev-inbox-v4"), options: .atomic)
+    }
+    let now = Int(Date().timeIntervalSince1970)
+    try feed(["cached", "invalid"])
+    _ = await client.tick(now: now)
+    let mixed = ["cached", "invalid", "other", "cached", "invalid"]
+    try feed(mixed)
+    let next = await client.tick(now: now + 1)
+    precondition(next.known == 3 && next.calls == 3 && next.pending == 2)
+    print("PASS invalid answer retries only its own input and duplicates, unrelated launches continue")
+    try feed(mixed + ["limit"])
+    _ = await client.tick(now: now + 2)
+    try feed(mixed + ["limit", "waiting", "cached"])
+    let limited = await client.tick(now: now + 3)
+    precondition(limited.calls == 4 && limited.known == 4 && limited.pending == 4)
+    precondition(limited.message == JevError.busy.rawValue)
+    print("PASS cached answers continue during global rate limits without a provider request")
+  }
+
   static func testLanes(_ root: URL) async throws {
     let dir = root.appendingPathComponent("lanes")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -270,6 +303,7 @@ struct JevChecks {
     func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
     try await testPrivateFile(dir)
     try await testLanes(dir)
+    try await testIsolation(dir)
     let mock = Fake()
     let worker = mock.worker(dir)
     let t = Int(Date().timeIntervalSince1970)
