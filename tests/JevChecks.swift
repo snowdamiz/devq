@@ -123,7 +123,21 @@ struct JevChecks {
     precondition(JevState.parse(Substring(service))?.1.context?.runningOverMinute == true)
     precondition(JevState.parse(Substring(module))?.1.context?.packageName == "runner")
     precondition(JevState.parse(Substring(terminal))?.1.context?.cpuBusy == true)
-    for row in [generic, service, app, module, terminal] {
+    // A long-running script with an attached compiler needs the same
+    // context as a development server. Only the invocation distinguishes them.
+    let script = "\(id)\tnode\tnode\t10110\t1\targv1\tvite-node --config demo.mjs verify.ts\t\t111000\tesbuild\tdevqd"
+    let watch = script.replacingOccurrences(of: "verify.ts", with: "--watch verify.ts")
+    let server = script.replacingOccurrences(of: "vite-node --config demo.mjs verify.ts", with: "vite --host")
+    let runnerStates = [script, watch, server].compactMap { JevState.parse(Substring($0))?.1 }
+    precondition(Set(runnerStates.map(\.fingerprint)).count == 3)
+    precondition(runnerStates.allSatisfy { $0.hasTerminal && $0.hasSocket && $0.hasChildren &&
+      $0.context?.childExecutables == ["esbuild"] && $0.context?.runningOverMinute == true &&
+      $0.context?.largeFootprint == true && $0.context?.cpuBusy == true })
+    precondition(runnerStates[0].context?.command == "node vite-node --config demo.mjs verify.ts")
+    precondition(runnerStates[1].context?.command.contains("--watch") == true)
+    precondition(runnerStates[2].context?.command == "node vite --host")
+    print("PASS busy script runner, watch mode and server retain distinct evidence with the same helper")
+    for row in [generic, service, app, module, terminal, script, watch, server] {
       let rich = JevState.parse(Substring(row))!.1
       let request = try JevAPI.request(rich, key: "fixture-value")
       let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
