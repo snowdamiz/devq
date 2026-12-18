@@ -111,6 +111,24 @@ struct JevChecks {
     precondition((try? JevAPI.request(state, key: "bad\nkey")) == nil)
     print("PASS basic Jev requests contain names and five booleans, bearer stays in header")
 
+    let basicHelper = "\(id)\tshared-name\tunknown\t00000\t0"
+    let persistent = basicHelper + String(repeating: "\t", count: 7) + "100"
+    let service = JevState.parse(Substring(persistent))!.1
+    let ordinary = JevState.parse(Substring(basicHelper))!.1
+    precondition(service.context?.interactiveOrPersistent == true && service.context?.command == "shared-name")
+    precondition(ordinary.context == nil && ordinary.fingerprint != service.fingerprint)
+    let request = try JevAPI.request(service, key: "fixture-value")
+    let serviceJSON = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+    let fields = (serviceJSON["state"] as! [String: Any])["context"] as! [String: Any]
+    precondition(Set(fields.keys) == ["command", "interactiveOrPersistent"])
+    for bad in [String(persistent.dropLast(3)) + "000", String(persistent.dropLast(3)) + "101",
+                persistent.replacingOccurrences(of: "\t00000\t", with: "\t10000\t"),
+                persistent.replacingOccurrences(of: "\tunknown\t", with: "\tparent\t"),
+                persistent.replacingOccurrences(of: "\t\t100", with: "\tchild\t100")] {
+      precondition(JevState.parse(Substring(bad)) == nil)
+    }
+    print("PASS persistent helper evidence uses existing fields and rejects malformed empty command rows")
+
     let detailed = "\(id)\tnode\tbash\t10110\t1\tvite-node\tcheck.ts\t\t--run\tesbuild\tzsh\t010"
     let context = JevState.parse(Substring(detailed))!.1
     let rich = try JevAPI.request(context, key: "fixture-value")

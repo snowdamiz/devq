@@ -23,8 +23,12 @@ struct JevState: Encodable, Equatable {
           s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) })
       }
       let flags = c[8].split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+      // Persistent system helpers have no CLI fields. Their executable
+      // supplies the command, with the same persistence flag as other tasks.
+      let persistenceOnly = c.count == 12 && c[2] == "unknown" && c[3].hasPrefix("00") &&
+        c[5...10].allSatisfy(\.isEmpty) && c[11] == "100"
       guard identifier(c[5], 64), identifier(c[6], 96), identifier(c[7], 64) || c[7] == "-m",
-            !c[5].isEmpty || !c[6].isEmpty || !c[7].isEmpty, c[8].utf8.count < 128,
+            persistenceOnly || !c[5].isEmpty || !c[6].isEmpty || !c[7].isEmpty, c[8].utf8.count < 128,
             c[8].isEmpty || flags.allSatisfy({ $0.hasPrefix("--") && $0.count > 2 &&
               identifier(String($0.dropFirst(2)), 39) }),
             c[9].isEmpty || JevState.name(c[9]), c[10].isEmpty || JevState.name(c[10]),

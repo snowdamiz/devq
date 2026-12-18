@@ -139,6 +139,17 @@ static bool remember(JevSample s) {
   samples[sampleCount++] = s;
   return true;
 }
+// A long-lived launchd helper can share its basename with a compiler.
+// Carry only the existing persistence bit. No arguments, location, age or
+// local classification cross the inbox boundary.
+static bool service_activity(JevSample *s, const char *path, pid_t parent, double age, bool context) {
+  if (!context || parent != 1 || age < 60 || s->flags[0] != '0' || s->flags[1] != '0' ||
+      strncmp(path, "/usr/libexec/", sizeof("/usr/libexec/") - 1))
+    return false;
+  strlcpy(s->activity, "100", sizeof(s->activity));
+  return true;
+}
+
 static void jev_scan(void) {
   if (!jevEnabled) return;
   static pid_t children[COUNT(pidmap)];
@@ -149,6 +160,7 @@ static void jev_scan(void) {
       children[pp] = children[pp] ? -1 : procs[i].kp_proc.p_pid;
   }
   jevScanned = jevAnswered = jevWorkers = jevBrowsers = jevUncertain = jevOverflow = 0;
+  time_t wall = time(NULL);
   for (unsigned i = 0; i < count; i++) {
     struct kinfo_proc *p = procs + i;
     pid_t pid = p->kp_proc.p_pid, pp = p->kp_eproc.e_ppid;
@@ -205,6 +217,8 @@ static void jev_scan(void) {
         sample.activity[0] = facts->persistent ? '1' : '0';
         sample.activity[1] = prior && prior->peakCPU >= .5 ? '1' : '0';
         sample.activity[2] = prior && prior->peakMem >= ramMiB / 64 ? '1' : '0';
+      } else if (start.tv_sec > 0) {
+        service_activity(&sample, path, pp, difftime(wall, start.tv_sec), jevContext);
       }
       id->image = havePath ? tag(path, strlen(path)) : 0;
       sample.key = jev_key(&sample, id->image, tag(parent, strlen(parent)), shape);
