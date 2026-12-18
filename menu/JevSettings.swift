@@ -70,48 +70,49 @@ struct JevSettings: View {
   private var status: JevStatus { controller.status }
 
   private func number(_ value: Int, _ name: String) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(name).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-      Text(value, format: .number).font(.system(size: 23, weight: .semibold, design: .rounded))
+    VStack(alignment: .leading, spacing: 3) {
+      Text(name).font(Scale.caption).foregroundStyle(.secondary)
+      Text(value, format: .number).font(Scale.title.monospacedDigit())
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private func heading(_ title: String, _ symbol: String) -> some View {
+    HStack(spacing: 7) {
+      Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+        .frame(width: 16)
+      Text(title).font(Scale.body.weight(.semibold))
+    }.accessibilityElement(children: .combine)
+  }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 13) {
-      HStack {
-        Button(action: back) {
-          Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
-            .frame(width: 28, height: 28).background(.primary.opacity(0.07), in: Circle())
-        }.buttonStyle(.plain).help("Back to DevQ")
-        HStack {
-          Text("Jev roles").font(.system(size: 19, weight: .semibold))
-          Spacer()
-        }.frame(height: 36).overlay { DragSurface() }
-      }
+    VStack(alignment: .leading, spacing: 12) {
+      ScreenHeader(title: "Jev roles", backHelp: "Back to DevQ", back: back) { EmptyView() }
       VStack(alignment: .leading, spacing: 10) {
-        Label(status.enabled ? "Process roles" : "Recognize background work",
-              systemImage: "square.stack.3d.up.fill").font(.headline).foregroundStyle(iris)
+        heading(status.enabled ? "Process roles" : "Recognize background work", "square.stack.3d.up")
         if status.enabled {
           HStack {
             number(status.known, "Reviewed")
             number(status.pending, "Pending")
             number(status.calls, "Calls today").help("All Jev attempts today, including earlier versions. Resets at midnight UTC.")
           }
-          Divider()
+          Hairline()
           HStack {
             Text("\(status.development) development")
             Spacer()
             Text("\(status.protected) protected")
             Spacer()
             Text("\(status.uncertain) uncertain")
-          }.font(.system(size: 12, weight: .medium)).monospacedDigit()
+          }.font(Scale.callout.weight(.medium)).monospacedDigit()
           Text("\(status.tentative) role predictions below 85% confidence")
-            .font(.callout).foregroundStyle(.secondary)
+            .foregroundStyle(.secondary)
             .help("Included in the development and protected totals. Uncertain means Jev could not choose a role. Each pattern is counted once.")
         } else {
           Text("Jev helps identify unfamiliar background processes. Start in observation mode and review its suggestions here.")
+            .foregroundStyle(.secondary)
         }
-      }.frame(maxWidth: .infinity, alignment: .leading).padding(16).modifier(GlassCard())
+      }
+      .font(Scale.callout).fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading).padding(14).modifier(Surface())
       if status.enabled {
         VStack(alignment: .leading, spacing: 6) {
           if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions,
@@ -119,47 +120,54 @@ struct JevSettings: View {
             HStack {
               Text("Suggested now").foregroundStyle(.secondary)
               Spacer()
-              Text("\(candidates) to queue · \(exclusions) to protect")
+              Text("\(candidates) to queue · \(exclusions) to protect").monospacedDigit()
             }.help("Distinct recent patterns that differ from local rules, subject to safety checks.")
             HStack {
               Text("Since start").foregroundStyle(.secondary)
               Spacer()
-              Text("\(queued) queued · \(protected) protected").fontWeight(.medium)
+              Text("\(queued) queued · \(protected) protected").fontWeight(.medium).monospacedDigit()
             }.help("Jobs paused by a Jev promotion and jobs excluded from control by Jev since the controller started.")
-            Divider().padding(.vertical, 3)
+            Hairline().padding(.vertical, 3)
           }
-          Toggle("Apply roles to new jobs", isOn: Binding(
-            get: { status.applying }, set: { controller.setApplying($0) }
-          )).toggleStyle(.switch).controlSize(.small).font(.headline)
+          HStack {
+            Text("Apply roles to new jobs").font(Scale.body.weight(.semibold))
+            Spacer()
+            Toggle("Apply roles to new jobs", isOn: Binding(
+              get: { status.applying }, set: { controller.setApplying($0) }
+            )).toggleStyle(.switch).controlSize(.small).labelsHidden()
+          }
           Text(snapshot.jevMode == "apply" && status.applying ?
             "DevQ checks local evidence and confidence before applying any role." :
             status.applying ? "Observing only. Applying roles requires Automatic mode and a live controller." :
             "Observing only. Suggestions do not change the queue.")
-            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
+            .font(Scale.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.font(Scale.callout)
       }
-      VStack(alignment: .leading, spacing: 7) {
-        Label("What goes to TypeSafe", systemImage: "lock.shield")
-          .font(.headline)
-        Text("Only categories for the tool, task, entry point, ancestry, launch, origin and behavior.")
-        Text("Commands, paths, unknown names and resource use stay on this Mac.")
-          .foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 6) {
+        heading("What goes to TypeSafe", "lock.shield")
+        Group {
+          Text("Only categories for the tool, task, entry point, ancestry, launch, origin and behavior.")
+          Text("Commands, paths, unknown names and resource use stay on this Mac.")
+            .foregroundStyle(.secondary)
+        }.font(Scale.callout).fixedSize(horizontal: false, vertical: true)
       }
       if !status.enabled {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
           HStack {
-            Text("TypeSafe API key").font(.headline)
+            Text("TypeSafe API key").font(Scale.callout.weight(.semibold))
             Spacer()
             Link("Get a key ↗", destination: URL(string: "https://console.typesafe.ai/keys")!)
+              .font(Scale.callout).foregroundStyle(Theme.accent)
           }
-          SecureField("Paste key", text: $key).textFieldStyle(.roundedBorder)
+          SecureField("Paste key", text: $key).textFieldStyle(.plain).font(Scale.body)
+            .padding(.horizontal, 9).frame(height: 28).modifier(FieldChrome())
             .onSubmit { if !key.isEmpty { connect() } }
           Text("Saved in Keychain after one test request. Usage is billed by TypeSafe. Up to 5,000 calls per day.")
-            .font(.callout).foregroundStyle(.secondary)
+            .font(Scale.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
       } else {
         Text("\(status.calls.formatted()) / 5,000 calls · \(status.tokens.formatted()) input tokens today")
-          .font(.callout).foregroundStyle(.secondary)
+          .font(Scale.caption).monospacedDigit().foregroundStyle(.secondary)
       }
       Spacer(minLength: 0)
       VStack(alignment: .leading, spacing: 10) {
@@ -170,20 +178,23 @@ struct JevSettings: View {
           } else {
             Text(status.message)
           }
-        }.font(.callout).foregroundStyle(.secondary)
+        }.font(Scale.caption).foregroundStyle(.secondary)
+        Hairline()
         HStack {
           Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
+            .font(Scale.callout).foregroundStyle(Theme.accent)
           Spacer()
           if status.enabled {
             Button("Disconnect and remove key") { controller.configure(nil) }
+              .buttonStyle(QuietButton())
           } else {
             Button("Verify and enable", action: connect)
-              .buttonStyle(.borderedProminent).disabled(key.isEmpty)
+              .buttonStyle(PrimaryButton()).disabled(key.isEmpty)
           }
         }
       }
     }
-    .font(.system(size: 13)).fixedSize(horizontal: false, vertical: false)
+    .font(Scale.body).fixedSize(horizontal: false, vertical: false)
     .disabled(controller.saving)
   }
 
