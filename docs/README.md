@@ -57,9 +57,9 @@ DevQ works locally by default. Open **… → Jev roles**, paste a [TypeSafe API
 
 **Reading the menu**
 
-- **Reviewed** counts cached patterns. Development and protected include tentative guesses. Uncertain means Jev could not pick a role. The confidence line shows how many guesses scored below 85%.
+- **Reviewed** counts cached patterns. Development and protected include tentative guesses. Uncertain means Jev could not pick a role. **Low confidence** counts guesses below 85%.
 - **Suggested now** counts potential changes among patterns seen in the last five seconds. **Since start** counts workers actually paused or excluded from management because of Jev. Neither measures accuracy.
-- **Calls today** includes earlier versions, verification and unsuccessful attempts. Matching pending inputs share a call. If Jev is uncertain, the same eight labels can reuse that answer until its original six-hour expiry. This saves calls across projects without granting any control. The limit is 5,000 attempts per UTC day.
+- **Usage today** shows calls and input tokens since midnight UTC. Calls include key verification, unsuccessful attempts and earlier versions. DevQ has no daily call cap. TypeSafe billing and provider rate limits still apply. Matching pending inputs share a call. If Jev is uncertain, the same eight labels can reuse that answer until its original six-hour expiry. This saves calls across projects without granting any control.
 
 **Apply roles to new jobs** uses cached roles in Automatic mode. DevQ uses the lower of model confidence and winning probability. These starting thresholds are conservative settings, pending validation on more workloads.
 

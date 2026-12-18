@@ -62,7 +62,6 @@ enum JevError: String, Error {
   case format = "Unexpected Jev response. Local scheduling continues."
   case keychain = "Couldn’t access the login keychain."
   case storage = "Couldn’t update private DevQ data."
-  case limit = "Daily limit reached. Resumes at midnight UTC."
 }
 
 private final class NoRedirect: NSObject, URLSessionTaskDelegate {

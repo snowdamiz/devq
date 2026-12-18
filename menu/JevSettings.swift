@@ -84,90 +84,117 @@ struct JevSettings: View {
     }.accessibilityElement(children: .combine)
   }
 
-  var body: some View {
+  private func category(_ value: Int, _ name: String, _ color: Color) -> some View {
+    HStack(spacing: 5) {
+      Circle().fill(color).frame(width: 6, height: 6)
+      Text("\(value.formatted()) \(name)").monospacedDigit()
+    }.font(Scale.caption).accessibilityElement(children: .combine)
+  }
+
+  private var roles: some View {
     VStack(alignment: .leading, spacing: 12) {
+      heading("Process roles", "square.stack.3d.up")
+      HStack {
+        number(status.known, "Reviewed")
+        number(status.pending, "Pending")
+        number(status.tentative, "Low confidence")
+          .help("Development or protected roles below 85% confidence.")
+      }
+      GeometryReader { bounds in
+        let unit = bounds.size.width / CGFloat(max(1, status.known))
+        HStack(spacing: 0) {
+          Theme.accent.frame(width: unit * CGFloat(status.development))
+          Color.teal.frame(width: unit * CGFloat(status.protected))
+          Color.secondary.opacity(0.45).frame(maxWidth: .infinity)
+        }.clipShape(Capsule())
+      }.frame(height: 6).accessibilityHidden(true)
+      HStack(spacing: 4) {
+        category(status.development, "development", Theme.accent)
+        Spacer(minLength: 0)
+        category(status.protected, "protected", .teal)
+        Spacer(minLength: 0)
+        category(status.uncertain, "uncertain", .secondary)
+      }.lineLimit(1).minimumScaleFactor(0.86)
+    }.padding(14).modifier(Surface())
+  }
+
+  private var queue: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        heading("Queue impact", "list.bullet")
+        Spacer()
+        if !snapshot.online {
+          Text("Controller offline").foregroundStyle(.secondary)
+        } else if status.applying && snapshot.jevMode != "apply" {
+          Text("Needs Automatic mode").foregroundStyle(Theme.caution)
+        } else if !status.applying {
+          Text("Observing only").foregroundStyle(.secondary)
+        }
+      }
+      if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions,
+         let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
+        HStack {
+          Text("Suggested now").foregroundStyle(.secondary)
+          Spacer()
+          Text("\(candidates) to queue · \(exclusions) to protect").monospacedDigit()
+        }.help("Recent patterns that would change the queue, subject to local checks.")
+        HStack {
+          Text("Since start").foregroundStyle(.secondary)
+          Spacer()
+          Text("\(queued) queued · \(protected) protected").monospacedDigit()
+        }.help("Jobs paused or protected by Jev since the controller started.")
+      }
+      Hairline()
+      HStack {
+        Text("Apply roles to new jobs").font(Scale.body.weight(.medium))
+        Spacer()
+        Toggle("Apply roles to new jobs", isOn: Binding(
+          get: { status.applying }, set: { controller.setApplying($0) }
+        )).toggleStyle(.switch).controlSize(.small).labelsHidden()
+      }.help("DevQ checks confidence and local evidence before applying roles in Automatic mode.")
+    }.font(Scale.callout).padding(14).modifier(Surface())
+  }
+
+  private var usage: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      heading("Usage today", "chart.bar")
+      HStack {
+        number(status.calls, "Calls")
+          .help("All attempts, including key verification and retries. Resets at midnight UTC.")
+        number(status.tokens, "Input tokens")
+      }
+    }.padding(14).modifier(Surface())
+  }
+
+  private var setup: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      heading("Classify unfamiliar processes", "square.stack.3d.up")
+      Text("Jev starts in observation mode. Only process categories go to TypeSafe.")
+        .font(Scale.callout).foregroundStyle(.secondary)
+      Hairline()
+      HStack {
+        Text("TypeSafe API key").font(Scale.callout.weight(.semibold))
+        Spacer()
+        Link("Get a key ↗", destination: URL(string: "https://console.typesafe.ai/keys")!)
+          .font(Scale.callout).foregroundStyle(Theme.accent)
+      }
+      SecureField("Paste key", text: $key).textFieldStyle(.plain).font(Scale.body)
+        .padding(.horizontal, 9).frame(height: 28).modifier(FieldChrome())
+        .onSubmit { if !key.isEmpty { connect() } }
+      Text("Saved in Keychain. TypeSafe bills for usage.")
+        .font(Scale.caption).foregroundStyle(.secondary)
+    }.padding(14).modifier(Surface())
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
       ScreenHeader(title: "Jev roles", backHelp: "Back to DevQ", back: back) { EmptyView() }
-      VStack(alignment: .leading, spacing: 10) {
-        heading(status.enabled ? "Process roles" : "Recognize background work", "square.stack.3d.up")
-        if status.enabled {
-          HStack {
-            number(status.known, "Reviewed")
-            number(status.pending, "Pending")
-            number(status.calls, "Calls today").help("All Jev attempts today, including earlier versions. Resets at midnight UTC.")
-          }
-          Hairline()
-          HStack {
-            Text("\(status.development) development")
-            Spacer()
-            Text("\(status.protected) protected")
-            Spacer()
-            Text("\(status.uncertain) uncertain")
-          }.font(Scale.callout.weight(.medium)).monospacedDigit()
-          Text("\(status.tentative) role predictions below 85% confidence")
-            .foregroundStyle(.secondary)
-            .help("Included in the development and protected totals. Uncertain means Jev could not choose a role. Each pattern is counted once.")
-        } else {
-          Text("Jev helps identify unfamiliar background processes. Start in observation mode and review its suggestions here.")
-            .foregroundStyle(.secondary)
-        }
-      }
-      .font(Scale.callout).fixedSize(horizontal: false, vertical: true)
-      .frame(maxWidth: .infinity, alignment: .leading).padding(14).modifier(Surface())
       if status.enabled {
-        VStack(alignment: .leading, spacing: 6) {
-          if snapshot.online, let candidates = snapshot.jevCandidates, let exclusions = snapshot.jevExclusions,
-             let queued = snapshot.jevQueued, let protected = snapshot.jevProtected {
-            HStack {
-              Text("Suggested now").foregroundStyle(.secondary)
-              Spacer()
-              Text("\(candidates) to queue · \(exclusions) to protect").monospacedDigit()
-            }.help("Distinct recent patterns that differ from local rules, subject to safety checks.")
-            HStack {
-              Text("Since start").foregroundStyle(.secondary)
-              Spacer()
-              Text("\(queued) queued · \(protected) protected").fontWeight(.medium).monospacedDigit()
-            }.help("Jobs paused by a Jev promotion and jobs excluded from control by Jev since the controller started.")
-            Hairline().padding(.vertical, 3)
-          }
-          HStack {
-            Text("Apply roles to new jobs").font(Scale.body.weight(.semibold))
-            Spacer()
-            Toggle("Apply roles to new jobs", isOn: Binding(
-              get: { status.applying }, set: { controller.setApplying($0) }
-            )).toggleStyle(.switch).controlSize(.small).labelsHidden()
-          }
-          Text(snapshot.jevMode == "apply" && status.applying ?
-            "DevQ checks local evidence and confidence before applying any role." :
-            status.applying ? "Observing only. Applying roles requires Automatic mode and a live controller." :
-            "Observing only. Suggestions do not change the queue.")
-            .font(Scale.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.font(Scale.callout)
-      }
-      VStack(alignment: .leading, spacing: 6) {
-        heading("What goes to TypeSafe", "lock.shield")
-        Group {
-          Text("Only categories for the tool, task, entry point, ancestry, launch, origin and behavior.")
-          Text("Commands, paths, unknown names and resource use stay on this Mac.")
-            .foregroundStyle(.secondary)
-        }.font(Scale.callout).fixedSize(horizontal: false, vertical: true)
-      }
-      if !status.enabled {
-        VStack(alignment: .leading, spacing: 7) {
-          HStack {
-            Text("TypeSafe API key").font(Scale.callout.weight(.semibold))
-            Spacer()
-            Link("Get a key ↗", destination: URL(string: "https://console.typesafe.ai/keys")!)
-              .font(Scale.callout).foregroundStyle(Theme.accent)
-          }
-          SecureField("Paste key", text: $key).textFieldStyle(.plain).font(Scale.body)
-            .padding(.horizontal, 9).frame(height: 28).modifier(FieldChrome())
-            .onSubmit { if !key.isEmpty { connect() } }
-          Text("Saved in Keychain after one test request. Usage is billed by TypeSafe. Up to 5,000 calls per day.")
-            .font(Scale.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
+        roles
+        queue
+        usage
       } else {
-        Text("\(status.calls.formatted()) / 5,000 calls · \(status.tokens.formatted()) input tokens today")
-          .font(Scale.caption).monospacedDigit().foregroundStyle(.secondary)
+        setup
       }
       Spacer(minLength: 0)
       VStack(alignment: .leading, spacing: 10) {
@@ -182,6 +209,7 @@ struct JevSettings: View {
         Hairline()
         HStack {
           Link("Privacy ↗", destination: URL(string: "https://help.typesafe.ai/articles/5974925716")!)
+            .help("Only fixed categories go to TypeSafe. Commands, paths and resource usage stay on this Mac.")
             .font(Scale.callout).foregroundStyle(Theme.accent)
           Spacer()
           if status.enabled {

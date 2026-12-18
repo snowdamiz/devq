@@ -23,7 +23,6 @@ struct JevBook: Codable {
   var revision: String? = JevAPI.revision
   var entries = [String: Entry]()
   var day = 0, attempts = 0, tokens = 0
-  static let dailyLimit = 5000
   static let capacity = 4096
 
   mutating func refresh(_ now: Int) {
@@ -118,7 +117,7 @@ actor JevLearning {
       if source == "purpose-v3.json", usage.revision == JevAPI.revision {
         book = try JSONDecoder().decode(JevBook.self, from: data)
       } else {
-        // Retain the daily budget. Only reclassify a pattern when it recurs.
+        // Retain daily usage. Only reclassify a pattern when it recurs.
         try remove("apply-v3")
         try remove("roles-v3")
         book = JevBook(day: usage.day, attempts: usage.attempts, tokens: usage.tokens)
@@ -139,8 +138,7 @@ actor JevLearning {
     try JSONEncoder().encode(book).write(to: file("purpose-v3.json"), options: .atomic)
     try publishRoles()
   }
-  private func chargeAttempt() throws {
-    guard book.attempts < JevBook.dailyLimit else { throw JevError.limit }
+  private func recordAttempt() throws {
     book.attempts += 1
     do {
       try JSONEncoder().encode(book).write(to: file("purpose-v3.json"), options: .atomic)
@@ -187,7 +185,7 @@ actor JevLearning {
     let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
     do {
       try loadBook(Int(Date().timeIntervalSince1970))
-      try chargeAttempt()
+      try recordAttempt()
       let result = try await classify(JevAPI.probe, value)
       try Task.checkCancellation()
       try remove("inbox-v3")
@@ -297,11 +295,7 @@ actor JevLearning {
       }
       var answer: JevResult?
       if uncertain == nil {
-        guard book.attempts < JevBook.dailyLimit else {
-          status.message = JevError.limit.rawValue
-          return snapshot()
-        }
-        try chargeAttempt()
+        try recordAttempt()
         answer = try await classify(state, key)
         guard generation == current, exists("enabled") else { return snapshot() }
       }
