@@ -19,10 +19,10 @@ final class JevController: ObservableObject {
   private func schedule() {
     timer?.invalidate()
     guard status.enabled else { return }
-    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+    timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
       self?.poll()
     }
-    timer?.tolerance = 0.15
+    timer?.tolerance = 0.05
   }
 
   private func poll() {
@@ -181,7 +181,7 @@ struct JevSettings: View {
       SecureField("Paste key", text: $key).textFieldStyle(.plain).font(Scale.body)
         .padding(.horizontal, 9).frame(height: 28).modifier(FieldChrome())
         .onSubmit { if !key.isEmpty { connect() } }
-      Text("Saved in Keychain. TypeSafe bills for usage.")
+      Text("Saved in a private file on this Mac. TypeSafe bills for usage.")
         .font(Scale.caption).foregroundStyle(.secondary)
     }.padding(14).modifier(Surface())
   }

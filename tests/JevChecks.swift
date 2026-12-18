@@ -17,6 +17,60 @@ private final class Fake {
 
 @main
 struct JevChecks {
+  static func testPrivateFile(_ root: URL) async throws {
+    let fs = FileManager.default
+    let credentials = root.appendingPathComponent("credentials")
+    let file = credentials.appendingPathComponent("typesafe.key")
+    let secret = JevKey(directory: credentials)
+    func mode(_ url: URL) throws -> Int { try fs.attributesOfItem(atPath: url.path)[.posixPermissions] as! Int }
+    let data = root.appendingPathComponent("state")
+    try fs.createDirectory(at: data, withIntermediateDirectories: false)
+    func menu() -> JevLearning {
+      JevLearning(directory: data, classify: { _, key in
+        precondition(key == "synthetic-key")
+        return JevResult(kind: .other, confidence: 0.95, tokens: 7)
+      }, readKey: secret.read, saveKey: secret.save, deleteKey: secret.remove)
+    }
+    let enabled = data.appendingPathComponent("jev-enabled-v4")
+    try Data().write(to: enabled)
+    let missing = await menu().start()
+    precondition(!missing.enabled && !fs.fileExists(atPath: enabled.path))
+    let first = await menu().connect("synthetic-key")
+    let permissions = try (mode(credentials), mode(file))
+    precondition(first.enabled && permissions == (0o700, 0o600))
+    let reopened = menu()
+    let start = await reopened.start()
+    precondition(start.enabled && start.calls == 1)
+    let inbox = data.appendingPathComponent("jev-inbox-v4")
+    for id in ["1111111111111111", "2222222222222222"] {
+      try Data("\(id)\tuserapp\tparent\t01001\t0".utf8).write(to: inbox)
+      let result = await reopened.tick()
+      precondition(result.calls == 2 && result.protected >= 1)
+    }
+    let cached = await menu().start()
+    precondition(cached.known == 2 && cached.protected == 2)
+    let disconnect = await reopened.disconnect()
+    precondition(!disconnect.enabled && !fs.fileExists(atPath: file.path))
+    print("PASS private file persists across restarts, shares protective answers and is removed on disconnect")
+    try secret.save("first")
+    try secret.save("replacement")
+    let value = try secret.read()
+    precondition(value == "replacement")
+    try fs.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    precondition((try? secret.read()) == nil)
+    try secret.remove()
+    let target = root.appendingPathComponent("unrelated")
+    try Data("sentinel".utf8).write(to: target)
+    try fs.createSymbolicLink(at: file, withDestinationURL: target)
+    precondition((try? secret.read()) == nil && (try? secret.save("secret")) == nil)
+    try secret.remove()
+    let sentinel = try String(contentsOf: target)
+    precondition(sentinel == "sentinel")
+    try fs.setAttributes([.posixPermissions: 0o755], ofItemAtPath: credentials.path)
+    precondition((try? secret.save("secret")) == nil)
+    print("PASS private credentials reject unsafe permissions and symlinks without touching the target")
+  }
+
   static func main() async throws {
     let id = "123456789abcdef0"
     let sample = "\(id)\tbun\tSome New Launcher\t00100\t0"
@@ -49,10 +103,17 @@ struct JevChecks {
     let raw = """
       {"model":"jev-1.16.0","usage":{"input_tokens":190,"output_tokens":8},
        "answers":{"purpose":{"type":"choice","choice":"build","confidence":0.94,
-       "probabilities":{"worker":0.01,"browser":0,"server":0,"personal":0.01,"session":0,"system":0,"uncertain":0.03,"build":0.95}}}}
+       "probabilities":{"other":0.05,"browser":0,"build":0.95}}}}
       """
     let answer = try JevAPI.decode(Data(raw.utf8), status: 200)
     precondition(answer.kind == .build && answer.confidence == 0.94 && answer.tokens == 190)
+    let labels = questions["purpose"]?["criteria"] as! [String: String]
+    precondition(Set(labels.keys) == ["build", "browser", "other"])
+    let low = try JevAPI.decode(Data(raw.replacingOccurrences(of: "0.94", with: "0.25").utf8), status: 200)
+    precondition(low.kind == .uncertain && low.confidence == 0.25)
+    let oldReply = raw.replacingOccurrences(of: "\"other\":0.05", with: "\"other\":0.05,\"worker\":0.0")
+    precondition((try? JevAPI.decode(Data(oldReply.utf8), status: 200)) == nil)
+    print("PASS compact Jev roles preserve uncertainty and reject old answer schemas")
     for (code, error) in [(401, JevError.key), (402, .credit), (429, .busy), (503, .unavailable), (302, .unavailable)] {
       do { _ = try JevAPI.decode(Data(raw.utf8), status: code); fatalError() }
       catch let received as JevError { precondition(received == error) }
@@ -68,6 +129,7 @@ struct JevChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: dir) }
     func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
+    try await testPrivateFile(dir)
     let mock = Fake()
     let worker = mock.worker(dir)
     let t = Int(Date().timeIntervalSince1970)
@@ -181,9 +243,9 @@ struct JevChecks {
     var cached = JevBook()
     cached.refresh(t)
     let scores: [(JevKind, Double, String?)] = [
-      (.build, 0.85, "b"), (.worker, 0.99, "w"), (.browser, 1, "a"), (.session, 1, "i"),
-      (.personal, 1, "p"), (.server, 1, "s"), (.system, 1, "o"), (.uncertain, 1, nil),
-      (.build, 0.84, "b"), (.server, 0.7, "s")
+      (.build, 0.85, "b"), (.build, 0.99, "b"), (.browser, 1, "a"), (.other, 1, "p"),
+      (.other, 0.99, "p"), (.other, 0.90, "p"), (.other, 0.85, "p"), (.uncertain, 1, nil),
+      (.build, 0.84, "b"), (.other, 0.7, "p")
     ]
     for (index, value) in scores.enumerated() {
       let entry = JevBook.Entry(kind: value.0, confidence: value.1, expires: t + 500)
@@ -251,7 +313,7 @@ struct JevChecks {
 
     var expiring = JevBook()
     expiring.refresh(t)
-    for (kind, score, id) in [(JevKind.uncertain, 1.0, "a"), (.build, 0.69, "b"), (.worker, 0.9, "c")] {
+    for (kind, score, id) in [(JevKind.uncertain, 1.0, "a"), (.build, 0.69, "b"), (.build, 0.9, "c")] {
       expiring.record(JevResult(kind: kind, confidence: score, tokens: 3), for: [id], live: [], now: t)
     }
     expiring.refresh(t + 6 * 3600)
@@ -281,7 +343,7 @@ struct JevChecks {
     precondition(reuse.calls == firstReview.calls && reuse.tokens == firstReview.tokens && reuse.uncertain == 2)
     let emptyRoles = try String(contentsOf: repeatDir.appendingPathComponent("jev-roles-v4"))
     precondition(emptyRoles.split(separator: "\n").count == 2 && emptyRoles.contains(" u "))
-    repeats.kind = .worker
+    repeats.kind = .build
     try terminalFeed("0000000000000333", "test-runner")
     let distinct = await nextSession.tick(now: t + 201)
     precondition(distinct.calls == 3 && distinct.development == 1)
@@ -303,7 +365,7 @@ struct JevChecks {
     filled.refresh(t)
     func hex(_ index: Int) -> String { String(format: "%016x", index) }
     for index in 1...JevBook.capacity {
-      filled.entries[hex(index)] = JevBook.Entry(kind: .worker, confidence: 0.7, expires: t + 300 + index)
+      filled.entries[hex(index)] = JevBook.Entry(kind: .build, confidence: 0.7, expires: t + 300 + index)
     }
     try JSONEncoder().encode(filled).write(to: fullBook)
     try Data().write(to: full.appendingPathComponent("jev-enabled-v4"))
@@ -332,7 +394,7 @@ struct JevChecks {
     var inUse = Set(protected.entries.keys)
     inUse.remove(hex(2))
     inUse.insert(hex(6002))
-    let decision = JevResult(kind: .worker, confidence: 0.75, tokens: 55)
+    let decision = JevResult(kind: .build, confidence: 0.75, tokens: 55)
     protected.record(decision, for: [hex(6001), hex(6002)], live: inUse, now: t)
     precondition(protected.entries.keys.count == JevBook.capacity && protected.tokens == 55)
     precondition(Set(protected.entries.keys) == inUse)

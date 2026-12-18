@@ -5,17 +5,13 @@ struct JevBook: Codable {
     let kind: JevKind
     let confidence: Double
     let expires: Int
-    var uncertainInput: String?
+    var passiveInput: String?
     var role: String? {
       guard (0.70...1).contains(confidence) else { return nil }
       switch kind {
       case .build: return "b"
       case .browser: return "a"
-      case .worker: return "w"
-      case .server: return "s"
-      case .session: return "i"
-      case .personal: return "p"
-      case .system: return "o"
+      case .other: return "p"
       case .uncertain: return nil
       }
     }
@@ -38,7 +34,7 @@ struct JevBook: Codable {
                        fingerprint: String? = nil) {
     let lifetime = result.kind == .uncertain ? 6 * 3600 : result.confidence < 0.85 ? 86400 : 30 * 86400
     let entry = Entry(kind: result.kind, confidence: result.confidence, expires: now + lifetime,
-                      uncertainInput: result.kind == .uncertain ? fingerprint : nil)
+                      passiveInput: result.kind == .uncertain || result.kind == .other ? fingerprint : nil)
     store(entry, for: ids, live: live)
     tokens += result.tokens
   }
@@ -94,9 +90,9 @@ actor JevLearning {
   private var status = JevStatus()
 
   init(directory: URL, classify: @escaping Classify = JevAPI.classify,
-       readKey: @escaping () throws -> String = JevKey.read,
-       saveKey: @escaping (String) throws -> Void = JevKey.save,
-       deleteKey: @escaping () throws -> Void = JevKey.remove) {
+       readKey: @escaping () throws -> String = JevKey.local.read,
+       saveKey: @escaping (String) throws -> Void = JevKey.local.save,
+       deleteKey: @escaping () throws -> Void = JevKey.local.remove) {
     self.directory = directory
     self.classify = classify
     self.readKey = readKey
@@ -156,8 +152,8 @@ actor JevLearning {
     for entry in book.entries.values {
       switch entry.kind {
       case .uncertain: status.uncertain += 1
-      case .build, .worker, .browser: status.development += 1
-      case .server, .session, .personal, .system: status.protected += 1
+      case .build, .browser: status.development += 1
+      case .other: status.protected += 1
       }
       if entry.kind != .uncertain && entry.confidence < 0.85 { status.tentative += 1 }
     }
@@ -171,12 +167,16 @@ actor JevLearning {
       if exists("enabled") { status.message = "Verify to enable process names" }
       return status
     }
-    status.enabled = true
     do {
       try loadBook(Int(Date().timeIntervalSince1970))
       key = try readKey()
+      status.enabled = true
       status.message = "Watching all processes"
     } catch {
+      key = nil
+      status.enabled = false
+      try? remove("apply-v4")
+      try? remove("enabled-v4")
       status.message = ((error as? JevError) ?? .storage).rawValue
     }
     return snapshot()
@@ -297,14 +297,14 @@ actor JevLearning {
     busy = true
     defer { busy = false }
     do {
-      // Separate projects can send identical inputs. Only a non-decision
-      // can be reused across ticks. Copy its original expiry without renewal.
+      // Separate projects can send identical inputs. Only non-worker answers
+      // that cannot authorize a pause may be shared across ticks. Copy its original expiry without renewal.
       let fingerprint = state.fingerprint
-      let uncertain = book.entries.values.first {
-        $0.kind == .uncertain && $0.uncertainInput == fingerprint
+      let passive = book.entries.values.first {
+        ($0.kind == .uncertain || $0.kind == .other) && $0.passiveInput == fingerprint
       }
       var answer: JevResult?
-      if uncertain == nil {
+      if passive == nil {
         try recordAttempt()
         answer = try await classify(state, key)
         guard generation == current, exists("enabled-v4") else { return snapshot() }
@@ -316,8 +316,8 @@ actor JevLearning {
       if book.entries.count + matches.count > JevBook.capacity, let latest = readInbox() {
         live = Set(latest.map { $0.0 })
       }
-      if let uncertain {
-        book.store(uncertain, for: matches, live: live)
+      if let passive {
+        book.store(passive, for: matches, live: live)
       } else if let answer {
         book.record(answer, for: matches, live: live, now: now, fingerprint: fingerprint)
       }
