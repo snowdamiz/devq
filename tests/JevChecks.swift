@@ -129,6 +129,17 @@ struct JevChecks {
     precondition(JevState.parse(Substring(detailed.replacingOccurrences(of: "check.ts", with: "../check.ts"))) == nil)
     print("PASS validated context reaches the request and separates worker, watch and helper decisions")
 
+    let module = "\(id)\tnode\tnode\t10110\t1\t\tworker.js\t\t\tbrowser\tdevqd\t010\trunner"
+    let package = JevState.parse(Substring(module))!.1
+    precondition(package.context?.command == "runner worker.js")
+    precondition(JevState.parse(Substring(module + "/path")) == nil)
+    let moduleRequest = try JevAPI.request(package, key: "fixture-value")
+    let moduleBody = String(decoding: moduleRequest.httpBody!, as: UTF8.self)
+    precondition(moduleBody.contains("packageName") && moduleBody.contains("package workers"))
+    let test = "\(id)\tnode\tdevqd\t10110\t1\t\t\ttest\t--reporter\t\tzsh\t000\trunner"
+    precondition(JevState.parse(Substring(test))?.1.context?.command == "runner test --reporter")
+    print("PASS package subcommands and owned modules reach the package question without store paths")
+
     let raw = """
       {"model":"jev-1.16.0","usage":{"input_tokens":190,"output_tokens":8},
        "answers":{"purpose":{"type":"choice","choice":"build","confidence":0.94,

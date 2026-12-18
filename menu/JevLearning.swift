@@ -18,6 +18,7 @@ struct JevBook: Codable {
   }
   var revision: String? = JevAPI.revision
   var contextRevision: String? = JevAPI.contextRevision
+  var packageRevision: String? = JevAPI.packageRevision
   var entries = [String: Entry]()
   var day = 0, attempts = 0, tokens = 0
   static let capacity = 4096
@@ -107,15 +108,17 @@ actor JevLearning {
     if exists(name) { try FileManager.default.removeItem(at: file(name)) }
   }
   private func loadBook(_ now: Int) throws {
-    struct Usage: Decodable { let day, attempts, tokens: Int; let revision, contextRevision: String? }
+    struct Usage: Decodable { let day, attempts, tokens: Int; let revision, contextRevision, packageRevision: String? }
     let source = ["purpose-v4.json", "purpose-v3.json", "purpose-v2.json", "v1.json"].first(where: exists)
     if let source {
       let data = try Data(contentsOf: file(source))
       let usage = try JSONDecoder().decode(Usage.self, from: data)
       if source == "purpose-v4.json", usage.revision == JevAPI.revision,
-         usage.contextRevision == nil || usage.contextRevision == JevAPI.contextRevision {
+         usage.contextRevision == nil || usage.contextRevision == JevAPI.contextRevision,
+         usage.packageRevision == nil || usage.packageRevision == JevAPI.packageRevision {
         book = try JSONDecoder().decode(JevBook.self, from: data)
         book.contextRevision = JevAPI.contextRevision
+        book.packageRevision = JevAPI.packageRevision
       } else {
         // Retain daily usage. Only reclassify a pattern when it recurs.
         try remove("apply-v4")

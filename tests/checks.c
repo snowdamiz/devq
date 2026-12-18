@@ -830,6 +830,14 @@ static void test_jev_context(void) {
   facts = (LaunchFacts){0};
   launch_facts(&facts, COUNT(invalid), invalid);
   assert(!*facts.launcher && !*facts.script && !*facts.task);
+  char *runner[] = {"node", "node_modules/.bin/runner", "test", "--reporter=private"};
+  launch_facts(&facts, COUNT(runner), runner);
+  assert(EQ(facts.task, "test") && EQ(facts.package, "runner") && EQ(facts.options, "--reporter"));
+  facts = (LaunchFacts){0};
+  char *worker[] = {"node", "/private/node_modules/.store/id/node_modules/@scope/runner/lib/worker.js"};
+  launch_facts(&facts, COUNT(worker), worker);
+  assert(EQ(facts.package, "runner") && EQ(facts.script, "worker.js"));
+  facts = (LaunchFacts){0};
   char *module[] = {"python", "-m", "pytest", "-k", "private"};
   launch_facts(&facts, COUNT(module), module);
   assert(EQ(facts.task, "pytest") && !*facts.script);

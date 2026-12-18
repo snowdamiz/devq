@@ -276,12 +276,31 @@ static bool test_command(const char *exe, int ac, char **av) {
 // Command structure for Jev. This parser never assigns a role. Only take
 // names from entry-point positions, never from arbitrary option values.
 typedef struct {
-  char launcher[64], script[96], task[64], options[128];
+  char launcher[64], script[96], task[64], options[128], package[64];
   bool persistent;
 } LaunchFacts;
 static bool simple_name(const char *s, size_t capacity) {
   return isalpha((unsigned char)*s) && strlen(s) < capacity &&
          strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == strlen(s);
+}
+// Resolve the innermost package owning a module. Omit directories,
+// scope names and nested package-manager version or store identifiers.
+static void module_owner(LaunchFacts *f, const char *path) {
+  const char *segment = "node_modules/", *owner = NULL;
+  for (const char *p = path; (p = strstr(p, segment)); p += strlen(segment))
+    if (p == path || p[-1] == '/') owner = p + strlen(segment);
+  if (!owner) return;
+  if (*owner == '@') {
+    const char *slash = strchr(owner, '/');
+    if (!slash) return;
+    owner = slash + 1;
+  }
+  size_t size = strcspn(owner, "/");
+  if (owner[size] && size && size < sizeof(f->package)) {
+    char name[64] = {0};
+    memcpy(name, owner, size);
+    if (simple_name(name, sizeof(name))) strlcpy(f->package, name, sizeof(f->package));
+  }
 }
 static void launch_facts(LaunchFacts *f, int ac, char **av) {
   if (ac < 2) return;
@@ -307,12 +326,18 @@ static void launch_facts(LaunchFacts *f, int ac, char **av) {
         IS(dot, ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".cjs", ".mjs", ".py", ".rb",
            ".php", ".lua", ".sh", ".bash", ".zsh", ".swift", ".pl", ".exs", ".jar", ".go", ".r", ".R"))
       strlcpy(f->script, name, sizeof(f->script));
-    else if (verb && simple_name(av[i], sizeof(f->task)))
+    else if ((verb || (f->launcher[0] && !strchr(av[i], '.'))) &&
+             simple_name(av[i], sizeof(f->task)))
       strlcpy(f->task, av[i], sizeof(f->task));
+    if (f->script[0] && !f->launcher[0]) module_owner(f, av[i]);
   }
   if (verb && f->launcher[0] && !f->script[0] && !f->task[0])
     strlcpy(f->task, av[i - 1], sizeof(f->task));
   if (!f->launcher[0] && !f->script[0] && !f->task[0]) return;
+  if (f->launcher[0] && f->task[0]) {
+    strlcpy(f->package, f->launcher, sizeof(f->package));
+    memset(f->launcher, 0, sizeof(f->launcher));
+  }
   f->persistent = interactive_args(ac, av);
   for (int k = 1; k < ac; k++) {
     const char *arg = av[k];

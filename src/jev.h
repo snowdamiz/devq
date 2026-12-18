@@ -112,7 +112,7 @@ static void basename_only(char out[256], const char *path) {
 static uint64_t jev_key(const JevSample *sample, uint64_t image, uint64_t parent, uint64_t shape) {
   uint64_t atoms[] = {4, image, parent, shape, tag(sample->flags, 5)};
   if (!sample->activity[0]) return tag(atoms, sizeof(atoms));
-  uint64_t extended[] = {1, tag(atoms, sizeof(atoms)), tag(&sample->launch, sizeof(sample->launch)),
+  uint64_t extended[] = {2, tag(atoms, sizeof(atoms)), tag(&sample->launch, sizeof(sample->launch)),
                          tag(sample->ancestor, strlen(sample->ancestor)),
                          tag(sample->child, strlen(sample->child)), tag(sample->activity, 3)};
   return tag(extended, sizeof(extended));
@@ -178,10 +178,11 @@ static void jev_scan(void) {
       // Keep different CLI tasks isolated even if the public names agree.
       // Opaque processes are still included with the available metadata.
       uint64_t shape = 0;
-      if (havePath && !bundle && !system_path(path) && (jevContext || !protected_name(base(path)))) {
+      bool cli = !bundle || (jevContext && HAS(path, ".app/Contents/Resources/"));
+      if (havePath && cli && !system_path(path) && (jevContext || !protected_name(base(path)))) {
         Job local = {.pid = pid};
         bool complete = read_arguments(&local, path, false, &shape, jevContext ? &sample.launch : NULL);
-        shape = complete && !protected_name(base(path)) ? local_key(pid, shape) : 0;
+        shape = complete && !bundle && !protected_name(base(path)) ? local_key(pid, shape) : 0;
       }
       id->helper = 0;
       LaunchFacts *facts = &sample.launch;
@@ -236,6 +237,7 @@ static void jev_publish(void) {
     if (s->activity[0])
       fprintf(f, "\t%s\t%s\t%s\t%s\t%s\t%s\t%s", s->launch.launcher, s->launch.script,
               s->launch.task, s->launch.options, s->child, s->ancestor, s->activity);
+    if (s->launch.package[0]) fprintf(f, "\t%s", s->launch.package);
     fputc('\n', f);
   }
   bool ok = !ferror(f);

@@ -180,6 +180,8 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
     daemon = None
     try:
         (state / "jev-context-v1").touch()
+        module = terminal("/sample/node_modules/runner/lib/worker.js")
+        package = terminal("node_modules/.bin/runner", "test", "--reporter=private")
         family = terminal("node_modules/.bin/vite-node", ".audit/check.ts", "--fixture-helper")
         prior = terminal(*script)
         daemon = sp.Popen([root / "build/devqd-lab", "serve"], cwd=state)
@@ -204,6 +206,11 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         assert f"{wrapped}  waiting" in status()
         wait(lambda: any(l.split("\t")[1:3] == ["node", "devqd-lab"] for l in lines()))
         assert "private" not in inbox.read_text()
+        assert any(len(f) == 13 and f[6] == "worker.js" and f[12] == "runner"
+                   for f in (l.split("\t") for l in lines()))
+        assert any(len(f) == 13 and f[7:9] == ["test", "--reporter"] and f[12] == "runner"
+                   for f in (l.split("\t") for l in lines()))
+        print("PASS package subcommand and worker owner survive upstream intake")
         assert any(l.split("\t")[5:9] == ["vite-node", "example.ts", "", "--config"] for l in lines())
         wait(lambda: any(l.split("\t")[5:10] == ["vite-node", "check.ts", "", "--fixture-helper", "esbuild"]
                          for l in lines()))
