@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>DevQ</string>
 <key>CFBundleDisplayName</key><string>DevQ</string>
 <key>CFBundleExecutable</key><string>DevQ</string>
-<key>CFBundleVersion</key><string>33</string>
-<key>CFBundleShortVersionString</key><string>2.17.3</string>
+<key>CFBundleVersion</key><string>34</string>
+<key>CFBundleShortVersionString</key><string>2.17.4</string>
 <key>CFBundleIconFile</key><string>DevQ.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>

@@ -119,6 +119,8 @@ struct JevStatus: Equatable {
 
 actor JevLearning {
   typealias Classify = (JevState, String) async throws -> JevResult
+  typealias ClassifyGroup = ([JevState], String) async throws -> [JevResult]
+  private let classifyGroup: ClassifyGroup?
   private let directory: URL
   private let classify: Classify
   private let reviewParent: Classify?
@@ -133,6 +135,8 @@ actor JevLearning {
   private var retry = 0, failures = 0, generation = 0
   private var busy = false
   static let maximumReviews = 6
+  private var activeRequests = 0
+  private var singleUntil = 0
   private var inFlight = [JevState]()
   private var cooldown = [String: Int]()
   private var transportFailures = 0
@@ -143,7 +147,7 @@ actor JevLearning {
   private var status = JevStatus()
 
   init(directory: URL, lanes: Int = 1, classify: @escaping Classify = JevAPI.classify,
-       reviewParent: Classify? = nil,
+       reviewParent: Classify? = nil, classifyGroup: ClassifyGroup? = nil,
        readKey: @escaping () throws -> String = JevKey.local.read,
        saveKey: @escaping (String) throws -> Void = JevKey.local.save,
        deleteKey: @escaping () throws -> Void = JevKey.local.remove) {
@@ -151,6 +155,7 @@ actor JevLearning {
     self.lanes = min(Self.maximumReviews, max(1, lanes))
     self.classify = classify
     self.reviewParent = reviewParent
+    self.classifyGroup = classifyGroup
     self.readKey = readKey
     self.saveKey = saveKey
     self.deleteKey = deleteKey
@@ -289,6 +294,8 @@ actor JevLearning {
     order.removeAll()
     pending.removeAll()
     inFlight.removeAll()
+    activeRequests = 0
+    singleUntil = 0
     cooldown.removeAll()
     transportFailures = 0
     inboxBytes = nil
@@ -337,18 +344,19 @@ actor JevLearning {
         order.append(id)
       }
       if pending[id]?.state != state {
-        pending[id] = Request(state: state, fingerprint: state.fingerprint)
+        pending[id] = Request(state: state, fingerprint: state.fingerprint, group: classifyGroup == nil ? nil : state.groupKey)
       }
     }
     return (recent, fresh)
   }
 
-  // One lane per distinct provider input. A slow answer cannot prevent a
+  // One lane per HTTP request. A slow answer cannot prevent a
   // different launch from using a free lane. In-flight duplicates join the
   // original request, including those observed during an await.
   private struct Request {
     let state: JevState
     let fingerprint: String
+    let group: JevState.GroupKey?
   }
 
   private func failure(_ error: Error, now: Int, input: String? = nil) {
@@ -417,6 +425,15 @@ actor JevLearning {
     }
   }
 
+  private func reviewPacket(_ packet: [Request], key: String, session: Int, now: Int) async throws -> [JevResult] {
+    if packet.count == 1 {
+      return [try await review(packet[0], key: key, session: session, now: now)]
+    }
+    guard let classifyGroup, packet.allSatisfy({ canReview($0.state, session: session) })
+    else { throw CancellationError() }
+    return try await classifyGroup(packet.map(\.state), key)
+  }
+
   func poll() async -> JevStatus {
     let session = generation
     var update = status
@@ -447,8 +464,8 @@ actor JevLearning {
       pending = pending.filter { $0.value.state.context == nil }
     }
     let session = generation
-    var batch = [Request]()
-    let available = now >= retry ? lanes - inFlight.count : 0
+    var batch = [[Request]]()
+    let available = now >= retry ? lanes - activeRequests : 0
     // Resolve cached answers independently of the network. A hit needs
     // neither a free request slot nor permission to retry the provider.
     func full() -> Bool {
@@ -490,8 +507,23 @@ actor JevLearning {
       let live = liveTurns < 3 ? (ready.first(where: fresh.contains) ?? ready.first(where: recent.contains)) : nil
       guard let id = live ?? ready.first, let request = pending[id] else { break }
       liveTurns = live == nil ? 0 : liveTurns + 1
-      batch.append(request)
-      ready.removeAll { pending[$0]?.state == request.state }
+      // Never delay a launch to form a group. Fill spare space only from
+      // compatible inputs already pending in this turn of the queue.
+      var group = [request]
+      if let key = request.group, now >= singleUntil {
+        var bytes = request.state.context?.command.utf8.count ?? 0
+        for other in ready {
+          guard group.count < JevAPI.groupSize else { break }
+          guard let next = pending[other], next.group == key,
+                !group.contains(where: { $0.state == next.state }) else { continue }
+          let size = next.state.context?.command.utf8.count ?? 0
+          guard bytes + size <= JevAPI.commandBudget else { continue }
+          group.append(next)
+          bytes += size
+        }
+      }
+      batch.append(group)
+      ready.removeAll { id in group.contains { $0.state == pending[id]?.state } }
     }
     let dirty = localHits > 0
     do {
@@ -502,31 +534,47 @@ actor JevLearning {
       failure(JevError.storage, now: now)
       return snapshot()
     }
-    inFlight += batch.map(\.state)
+    activeRequests += batch.count
+    inFlight += batch.flatMap { $0.map(\.state) }
     let started = ProcessInfo.processInfo.systemUptime
-    await withTaskGroup(of: (Request, Result<JevResult, Error>).self) { group in
-      for request in batch {
+    await withTaskGroup(of: ([Request], Result<[JevResult], Error>).self) { group in
+      for packet in batch {
         group.addTask {
           do {
-            let answer = try await self.review(request, key: key, session: session, now: now)
-            return (request, .success(answer))
-          } catch { return (request, .failure(error)) }
+            let answers = try await self.reviewPacket(packet, key: key, session: session, now: now)
+            return (packet, .success(answers))
+          } catch { return (packet, .failure(error)) }
         }
       }
-      for await (request, result) in group {
+      for await (packet, result) in group {
         guard generation == session else { continue }
-        inFlight.removeAll { $0 == request.state }
-        guard canReview(request.state, session: session) else { continue }
+        activeRequests -= 1
+        inFlight.removeAll { state in packet.contains { $0.state == state } }
+        guard packet.allSatisfy({ canReview($0.state, session: session) }) else { continue }
         let received = now + Int(ProcessInfo.processInfo.systemUptime - started)
         do {
-          let answer = try result.get()
+          let answers = try result.get()
+          guard answers.count == packet.count else { throw JevError.format }
           let (current, _) = ingest(now: received)
-          accept(request.state, answer: answer, fingerprint: request.fingerprint, recent: current, now: received)
+          for (request, answer) in zip(packet, answers) {
+            accept(request.state, answer: answer, fingerprint: request.fingerprint, recent: current, now: received)
+          }
           try saveBook()
           // A concurrent successful reply must never undo a rate limit.
           transportFailures = 0
           if retry <= now { failures = 0; retry = 0 }
-        } catch { failure(error, now: received, input: request.fingerprint) }
+        } catch {
+          if packet.count > 1 && error as? JevError == .format {
+            // Keep every input pending. Use the independent single-question
+            // route until the provider is accepting grouped requests again.
+            singleUntil = received + 300
+          } else {
+            failure(error, now: received, input: packet[0].fingerprint)
+            if packet.count > 1 && (error is URLError || error as? JevError == .unavailable) {
+              for request in packet.dropFirst() { cooldown[request.fingerprint] = received + 2 }
+            }
+          }
+        }
       }
     }
     guard generation == session else { return status }

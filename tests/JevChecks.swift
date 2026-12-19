@@ -292,6 +292,99 @@ struct JevChecks {
     print("PASS private credentials reject unsafe permissions and symlinks without touching the target")
   }
 
+  static func testGroups(_ root: URL) async throws {
+    func row(_ i: Int, _ mode: String = "-compile", flags: String = "01000") -> String {
+      let id = String(format: "%016x", i)
+      return "\(id)\ttool\tlauncher\t\(flags)\t1\targv1\t\(mode) demo\(i).abc one.abc two.abc -o demo\(i).xyz\t\t010000\t\tparent"
+    }
+    func state(_ i: Int, _ mode: String = "-compile", flags: String = "01000") -> JevState {
+      JevState.parse(Substring(row(i, mode, flags: flags)))!.1
+    }
+    let states = [state(1), state(2)]
+    let req = try JevAPI.groupRequest(states, key: "fixture")
+    let doc = try JSONSerialization.jsonObject(with: req.httpBody!) as! [String: Any]
+    let items = doc["state"] as! [String: Any]
+    let queries = doc["questions"] as! [String: Any]
+    precondition(Set(items.keys) == ["task0", "task1"] && Set(items.keys) == Set(queries.keys))
+    for i in states.indices {
+      let original = try JSONSerialization.jsonObject(with: JSONEncoder().encode(states[i])) as! NSDictionary
+      precondition(original.isEqual(items["task\(i)"] as! NSDictionary))
+    }
+    for changed in [state(2, "--watch"), state(2, "-compile --serve"), state(2, flags: "01100"),
+                    state(2, flags: "01010"), state(2, "script")] {
+      precondition((try? JevAPI.groupRequest([states[0], changed], key: "fixture")) == nil)
+    }
+    precondition((try? JevAPI.groupRequest((1...7).map { state($0) }, key: "fixture")) == nil)
+    let long = row(1).replacingOccurrences(of: "one.abc", with: String(repeating: "source.abc ", count: 260) + "one.abc")
+    let large = JevState.parse(Substring(long))!.1
+    precondition((try? JevAPI.groupRequest(Array(repeating: large, count: 6), key: "fixture")) == nil)
+    let service = "0000000000000001\tcom.vendor.build\tcom.vendor.backend\t01010\t0\targv1\t--log-no-timestamp\t\t100000\t\tcom.vendor.backend"
+    let background = JevState.parse(Substring(service))!.1
+    precondition(background.groupKey == nil && background.appBundle && background.hasSocket)
+    precondition(background.context?.runningOverMinute == true && background.context?.command == "com.vendor.build --log-no-timestamp")
+    print("PASS grouped jobs retain complete evidence and separate modes, socket scopes, service data and request limits")
+
+    let raw = """
+    {"model":"jev-fixture","usage":{"input_tokens":131},"answers":{
+      "task1":{"type":"choice","choice":"other","confidence":0.92,"probabilities":{"other":0.95,"browser":0,"build":0.05}},
+      "task0":{"type":"choice","choice":"build","confidence":0.93,"probabilities":{"other":0.02,"browser":0,"build":0.98}}}}
+    """
+    let results = try JevAPI.decodeGroup(Data(raw.utf8), status: 200, count: 2)
+    precondition(results.map(\.kind) == [.build, .other] && results.map(\.tokens) == [131, 0])
+    for mismatch in [raw.replacingOccurrences(of: "task1", with: "task9"),
+                     raw.replacingOccurrences(of: "0.95", with: "0.01")] {
+      precondition((try? JevAPI.decodeGroup(Data(mismatch.utf8), status: 200, count: 2)) == nil)
+    }
+    precondition((try? JevAPI.decodeGroup(Data(raw.utf8), status: 200, count: 3)) == nil)
+    print("PASS Jev reply keys bind each role regardless of order and reject missing, foreign and invalid decisions")
+
+    func client(_ name: String, _ lines: [String], send: @escaping JevLearning.ClassifyGroup) async throws -> JevLearning {
+      let dir = root.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+      for marker in ["enabled-v4","context-v1"] { try Data().write(to: dir.appendingPathComponent("jev-" + marker)) }
+      let learner = JevLearning(directory: dir, lanes: 6, classify: { _, _ in
+        JevResult(kind: .other, confidence: 0.95, tokens: 41)
+      }, classifyGroup: send, readKey: { "fixture" })
+      _ = await learner.start()
+      try Data(lines.joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("jev-inbox-v4"))
+      return learner
+    }
+    let now = Int(Date().timeIntervalSince1970)
+    let grouped = try await client("grouped", [row(1),row(2)]) { group, _ in
+      precondition(group == states)
+      return results
+    }
+    let answer = await grouped.tick(now: now)
+    let stored = try String(contentsOf: root.appendingPathComponent("grouped/jev-roles-v4"))
+    precondition(answer.calls == 1 && answer.tokens == 131 && answer.pending == 0 && answer.known == 2)
+    precondition(stored.contains("0000000000000001 b ") && stored.contains("0000000000000002 p "))
+    let duplicate = await grouped.tick(now: now + 1)
+    precondition(duplicate.calls == 1 && duplicate.tokens == 131)
+    print("PASS separate local roles for distinct grouped commands, billed once and reused without another call")
+
+    let fallback = try await client("missing", [row(1), row(2)]) { _, _ in [results[0]] }
+    let rejected = await fallback.tick(now: now)
+    precondition(rejected.known == 0 && rejected.pending == 2 && rejected.calls == 1)
+    let recovered = await fallback.tick(now: now + 1)
+    precondition(recovered.calls == 3 && recovered.tokens == 82 && recovered.protected == 2)
+    let limited = try await client("limited", [row(1),row(2)]) { _, _ in throw JevError.busy }
+    _ = await limited.tick(now: now)
+    let blocked = await limited.tick(now: now + 5)
+    precondition(blocked.calls == 1 && blocked.known == 0 && blocked.pending == 2)
+    print("PASS partial grouped answers authorize nothing and retry individually while account rate limits remain in force")
+
+    let many = try await client("many", (1...180).map {row($0)}) { group, _ in
+      precondition(group.count == 6)
+      return group.indices.map { i in JevResult(kind: .build, confidence: 0.98, tokens: i == 0 ? 120 : 0) }
+    }
+    for round in 1...5 {
+      let status = await many.tick(now: now)
+      precondition(status.calls == round * 6 && status.development == round * 36)
+      precondition(status.pending == 180 - round * 36 && status.tokens == round * 720)
+    }
+    print("PASS 180 distinct tasks keep 180 decisions in 30 requests across five rounds of six lanes")
+  }
+
   static func main() async throws {
     let id = "123456789abcdef0"
     let sample = "\(id)\tbun\tSome New Launcher\t00100\t0"
@@ -431,6 +524,7 @@ struct JevChecks {
     func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
     try await testPrivateFile(dir)
     try await testLanes(dir)
+    try await testGroups(dir)
     try await testIsolation(dir)
     try await testReviewBurst(dir)
     try await testParentReview(dir)

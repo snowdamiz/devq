@@ -5,7 +5,7 @@ final class JevController: ObservableObject {
   @Published private(set) var status = JevStatus()
   @Published private(set) var saving = false
   private let worker = JevLearning(directory: Local.directory, lanes: JevLearning.maximumReviews,
-                                   reviewParent: JevAPI.reviewParent)
+                                   reviewParent: JevAPI.reviewParent, classifyGroup: JevAPI.classifyGroup)
   private var timer: Timer?
   private var revision = 0
   private var active = [UUID: Task<Void, Never>]()
