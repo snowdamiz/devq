@@ -385,6 +385,45 @@ struct JevChecks {
     print("PASS 180 distinct tasks keep 180 decisions in 30 requests across five rounds of six lanes")
   }
 
+  static func testServiceConfirmation(_ root: URL) async throws {
+    let dir = root.appendingPathComponent("service-check")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    func file(_ name: String) -> URL { dir.appendingPathComponent("jev-" + name) }
+    for flag in ["enabled-v4", "context-v1"] { try Data().write(to: file(flag)) }
+    let primary: JevLearning.Classify = { state, _ in
+      JevResult(kind: state.executable == "protected" ? .other : .build, confidence: 0.86, tokens: 10)
+    }
+    let confirmation: JevLearning.Classify = { state, _ in
+      precondition(state.needsServiceCheck && state.executable != "protected")
+      if state.executable == "offline" { throw JevError.unavailable }
+      let kind: JevKind = state.executable == "worker" ? .build : .other
+      return JevResult(kind: kind, confidence: 0.99, tokens: 20)
+    }
+    let worker = JevLearning(directory: dir, lanes: 6, classify: primary, verifyService: confirmation,
+                             readKey: { "fixture" })
+    _ = await worker.start()
+    let rows = ["service","worker","protected","offline","direct"].enumerated().map { i, name in
+      let flags = name == "direct" ? "00010" : "01010"
+      return "112233445566778\(i)\t\(name)\tbackend\t\(flags)\t1\targv1\t--log-level\t\t100000\t\tbackend"
+    }
+    try Data(rows.joined(separator: "\n").utf8).write(to: file("inbox-v4"))
+    let result = await worker.poll()
+    precondition(result.calls == 8 && result.tokens == 90 && result.uncertain == 1)
+    let roles = try String(contentsOf: file("roles-v4"))
+    for (i, role) in ["p 990","b 860","p 860","u 0","b 860"].enumerated() {
+      precondition(roles.contains("112233445566778\(i) \(role) "))
+    }
+    let sample = JevState.parse(Substring(rows[0]))!.1
+    func request(_ verify: Bool) throws -> [String: Any] {
+      let payload = try JevAPI.request(sample, key: "fixture", verifyService: verify)
+      return try JSONSerialization.jsonObject(with: payload.httpBody!) as! [String: Any]
+    }
+    let original = try request(false), service = try request(true)
+    precondition((original["state"] as! NSDictionary).isEqual(service["state"] as! NSDictionary))
+    precondition(!(original["questions"] as! NSDictionary).isEqual(service["questions"] as! NSDictionary))
+    print("PASS bundled socket workers need Jev agreement, failures stay unresolved and protected processes skip extra calls")
+  }
+
   static func main() async throws {
     let id = "123456789abcdef0"
     let sample = "\(id)\tbun\tSome New Launcher\t00100\t0"
@@ -524,6 +563,7 @@ struct JevChecks {
     func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
     try await testPrivateFile(dir)
     try await testLanes(dir)
+    try await testServiceConfirmation(dir)
     try await testGroups(dir)
     try await testIsolation(dir)
     try await testReviewBurst(dir)

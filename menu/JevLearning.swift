@@ -124,6 +124,7 @@ actor JevLearning {
   private let directory: URL
   private let classify: Classify
   private let reviewParent: Classify?
+  private let verifyService: Classify?
   private let readKey: () throws -> String
   private let saveKey: (String) throws -> Void
   private let deleteKey: () throws -> Void
@@ -148,6 +149,7 @@ actor JevLearning {
 
   init(directory: URL, lanes: Int = 1, classify: @escaping Classify = JevAPI.classify,
        reviewParent: Classify? = nil, classifyGroup: ClassifyGroup? = nil,
+       verifyService: Classify? = nil,
        readKey: @escaping () throws -> String = JevKey.local.read,
        saveKey: @escaping (String) throws -> Void = JevKey.local.save,
        deleteKey: @escaping () throws -> Void = JevKey.local.remove) {
@@ -155,6 +157,7 @@ actor JevLearning {
     self.lanes = min(Self.maximumReviews, max(1, lanes))
     self.classify = classify
     self.reviewParent = reviewParent
+    self.verifyService = verifyService
     self.classifyGroup = classifyGroup
     self.readKey = readKey
     self.saveKey = saveKey
@@ -407,21 +410,32 @@ actor JevLearning {
   private func review(_ request: Request, key: String, session: Int, now: Int) async throws -> JevResult {
     let state = request.state
     guard canReview(state, session: session) else { throw CancellationError() }
-    let first = try await classify(state, key)
-    // One refinement within the same lane and original review window.
-    // Use the same evidence. Only Jev can supply a role on either pass.
-    guard first.kind == .uncertain, state.context?.childExecutables.isEmpty == false,
-          let reviewParent, canReview(state, session: session), now >= retry else { return first }
-    book.tokens += first.tokens
+    var answer = try await classify(state, key)
+    if answer.kind == .uncertain, state.context?.childExecutables.isEmpty == false, let reviewParent {
+      answer = try await followUp(request, after: answer, using: reviewParent, key: key, session: session, now: now)
+    }
+    // Require two Jev decisions before trusting a worker label for a bundled
+    // process with a socket. This never promotes a protected or unknown job.
+    guard answer.kind == .build && state.needsServiceCheck else { return answer }
+    guard let verifyService else { return JevResult(kind: .uncertain, confidence: 0, tokens: answer.tokens) }
+    let confirmation = try await followUp(request, after: answer, using: verifyService, key: key, session: session, now: now)
+    if confirmation.kind == .other { return confirmation }
+    return JevResult(kind: confirmation.kind == .build ? .build : .uncertain,
+                     confidence: min(answer.confidence, confirmation.confidence), tokens: confirmation.tokens)
+  }
+
+  private func followUp(_ request: Request, after answer: JevResult, using classify: Classify,
+                        key: String, session: Int, now: Int) async throws -> JevResult {
+    guard canReview(request.state, session: session) else { throw CancellationError() }
+    guard now >= retry else { return JevResult(kind: .uncertain, confidence: 0, tokens: answer.tokens) }
+    book.tokens += answer.tokens
     try recordAttempt()
     do {
-      return try await reviewParent(state, key)
+      return try await classify(request.state, key)
     } catch {
-      guard canReview(state, session: session) else { throw error }
+      guard canReview(request.state, session: session) else { throw error }
       failure(error, now: now, input: request.fingerprint)
-      // The first reply was already billed. Cache the unresolved answer
-      // instead of paying for the first request again on every poll.
-      return JevResult(kind: .uncertain, confidence: first.confidence, tokens: 0)
+      return JevResult(kind: .uncertain, confidence: 0, tokens: 0)
     }
   }
 
