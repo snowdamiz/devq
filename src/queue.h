@@ -291,6 +291,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->peakCPU = fmax(j->peakCPU, j->cpu);
   }
   j->mem = r.ri_phys_footprint / MIB;
+  j->resident = r.ri_resident_size / MIB;
   j->cold = cold_pages(&j->quietSince, dt, seconds - j->consumed, j->mem,
                        r.ri_resident_size / MIB);
   j->peakMem = fmax(j->peakMem, j->mem);
@@ -445,7 +446,7 @@ static void collect(void) {
   }
   qsort(jobs, nj, sizeof(Job), cmp);
 }
-static double reserve(Job *j) {
+static double reserve(const Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
   if (j->guarded || j->priorityOnly)
@@ -570,8 +571,18 @@ static double worker_spacing(Job *j, Meter m, bool fits) {
 /* A persistent backlog with idle cores at fair heat can spend less time
    observing each start. Require a continuous window of healthy samples.
    A large start, a probe or a gap in measurement restarts the window. */
-static double spareSince, spareSample;
+static double spareSince, spareSample, warningSince;
+static bool warning_headroom(Meter m) {
+  return m.pressure == 2 && !m.manual && m.level == 0 && !m.power.lidSleep &&
+         m.power.thermal < SERIOUS && m.cpu < .75 && m.lag < cfg.goodLag &&
+         m.load < cfg.lowLoad && m.swap < cfg.lowSwap / 10 &&
+         m.cache >= cfg.cache + ramMiB / 32;
+}
 static void track_headroom(Meter m, int waiting, bool probing) {
+  if (waiting < 2 || probing || !warning_headroom(m))
+    warningSince = 0;
+  else if (!warningSince || now <= spareSample || now - spareSample >= OBSERVE / 2)
+    warningSince = now;
   if (waiting < 2 || probing || m.manual || m.power.thermal != FAIR ||
       m.power.lidSleep || m.level != 0 || m.pressure != 1 || m.cpu >= .75 ||
       m.cache < cfg.cache || m.swap >= cfg.lowSwap / 2 ||
@@ -604,6 +615,17 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
   if (accelerate) {
     double ramp = clamp((m.cpu - .45) / .30);
     m.pace = fmin(m.pace, .4 + (OBSERVE - .4) * ramp);
+  }
+  // A warning can persist after paging stops. Shorten only the gap for
+  // already queued small workers. Preserve room for two more starts both
+  // in the discounted budget and above the full cache reserve.
+  if (warningSince && spareSample == now && now - warningSince >= OBSERVE &&
+      warning_headroom(m) && small_waiter(j) && !j->pending && !j->probe) {
+    double margin = 2 * fmax(ramMiB / 64, reserve(j));
+    if (used + cost + margin <= m.budget && m.cache >= cfg.cache + margin) {
+      double ramp = clamp((m.cpu - .45) / .30);
+      m.pace = fmin(m.pace, fmax(observeUntil - lastAdmission, .4 + 3.6 * ramp));
+    }
   }
   if (parentCredit > 0 && used + cost <= m.budget && used + cost + parentCredit > m.budget &&
       !fits)
@@ -699,9 +721,89 @@ static double fill_room(Job *head, double spare, double running, double need) {
   }
   return fmin(ramMiB / 32, fmin(spare / 2, head->fillLimit - running));
 }
+/* A cold parent waiting on a stopped child cannot finish and return its
+   footprint. Allow one dependency to make progress without raising the
+   budget for unrelated work. Never spend compression savings twice. */
+static bool dependency_window(Meter m) {
+  bool cacheOnly = m.pressure == 2 && m.cause == CACHE && m.level < 1;
+  bool cool = m.power.thermal == NOMINAL ||
+              (m.power.thermal == FAIR && m.level == 0 && m.cache >= cfg.cache);
+  return !m.manual && (m.level == 0 || cacheOnly) && (m.pressure == 1 || m.pressure == 2) &&
+         cool && !m.power.lidSleep && m.cpu < .65 &&
+         m.load < cfg.lowLoad && m.lag < cfg.goodLag && m.swap < cfg.lowSwap / 10 &&
+         m.cache >= cfg.cache / 2 && m.usedSwap > 0 && m.budget > 0;
+}
+static bool quiet_parent(const Job *p) {
+  return p && p->guarded && p->waitingChild && !p->held && p->last == now &&
+         p->cold >= ramMiB / 64;
+}
+static bool dependency_fits(const Job *j, const Job *parent, Meter m,
+                            double charged, double coldParents, double savings) {
+  if (!dependency_window(m) || !j->held || !j->eligible || j->launch || j->pending ||
+      j->guarded || j->priorityOnly || j->sessionLeader || j->wasParent ||
+      j->last != now || now - j->queued < 4 || !quiet_parent(parent) ||
+      parent->pid != j->ppid || parent->birth >= j->birth)
+    return false;
+  // Already-resident pages are charged in full. Count at most 75% of
+  // the current footprint as warm, and reserve at least one small start.
+  double existing = fmin(j->mem * .75, j->resident);
+  double cost = fmax(ramMiB / 64, fmax(reserve(j), j->peakMem) - existing);
+  double allowance = fmin(m.usedSwap - parentCredit, coldParents - savings);
+  double floor = m.power.thermal == FAIR ? cfg.cache : cfg.cache / 2;
+  bool fits = cost <= ramMiB / 16 && m.cache >= floor + cost;
+  // A partially executed worker can be larger. Require the full cache
+  // floor in that case. Never stretch a forecast for a new large launch.
+  if (!fits && j->mem >= ramMiB / 16 && cost <= ramMiB / 8)
+    fits = m.cache >= cfg.cache + cost;
+  return fits && allowance > 0 && charged + cost <= m.budget + allowance;
+}
+
+// Remember one family by lifetime, never by name. A synchronous runner
+// can launch several checks in succession before returning its memory.
+static struct {
+  pid_t pid;
+  uint64_t birth;
+  double until;
+} family;
+static double dependencySince, dependencySample;
+static double dependency_savings(Meter m, double parents) {
+  // Only subtract the maximum compression benefit of these parents.
+  // Unrelated cold workers cannot use up a parent's entire allowance.
+  return fmin(coldCredit, compression_credit(m, parents) + parentCredit);
+}
+static Job *dependency_candidate(Meter m, double charged, double parents,
+                                 int count, bool idle) {
+  if (!idle || count == 0 || line[0]->delay != MEMORY || parents <= dependency_savings(m, parents) ||
+      !dependency_window(m) || now - lastAdmission < 4) {
+    dependencySince = 0;
+    return NULL;
+  }
+  if (!dependencySince || now <= dependencySample || now - dependencySample >= 2)
+    dependencySince = now;
+  dependencySample = now;
+  if (now - dependencySince < 4) return NULL;
+
+  Job *preferred = family.until > now ? find(jobs, nj, family.pid) : NULL;
+  if (preferred && preferred->birth != family.birth) preferred = NULL;
+  Job *first = NULL;
+  for (int i = 0; i < count; i++) {
+    Job *j = line[i];
+    if (!j->held || j->launch) continue;
+    Job *parent = find(jobs, nj, j->ppid);
+    if (preferred && parent == preferred && now - j->queued < 4)
+      return NULL; // Let a just-launched sibling establish a quiet window.
+    if (!dependency_fits(j, parent, m, charged, parents, dependency_savings(m, parents))) continue;
+    if (parent == preferred) return j;
+    if (!first) first = j;
+  }
+  return first;
+}
 static void schedule(Meter m) {
   update_recovery(m);
   bool blocked = false, dirty = false, runningProbe = false;
+  bool busy = false;
+  Job *dependency = NULL;
+  double coldParents = 0;
   double runningFills = 0, room = 0;
   uint64_t through = 0;
   double used = browserMem, resident = browserMem, cpu = browserCPU;
@@ -713,6 +815,9 @@ static void schedule(Meter m) {
                           j->last == now && j->cold > 0;
     if (sleepingParent)
       parents += j->cold;
+    if (quiet_parent(j))
+      coldParents += j->cold;
+    busy |= j->pending || (j->active && j->managed && !sleepingParent);
     runningProbe |= j->probe && !sleepingParent;
     resident += j->mem;
     if (!j->held && (j->guarded || j->priorityOnly))
@@ -805,6 +910,9 @@ static void schedule(Meter m) {
     if (probe)
       j->delay = READY;
     bool adjusted = false, fill = false;
+    if (i == 0)
+      dependency = dependency_candidate(m, used - coldCredit, coldParents, candidates,
+                                        !dry && !busy && !runningProbe);
     if (!blocked && stalled(j, m)) {
       double spare = m.budget - (used - coldCredit);
       double margin = hint_margin(j, m, extra);
@@ -831,7 +939,16 @@ static void schedule(Meter m) {
       j->delay = READY;
       room = 0;
     }
+    // Ordinary admission and funded backfills always get first choice.
+    bool drain = dependency == j && (j->delay == MEMORY || j->delay == FIFO) &&
+                 dependency_fits(j, find(jobs, nj, j->ppid), m, used - coldCredit,
+                                 coldParents, dependency_savings(m, coldParents));
+    if (drain) {
+      probe = true;
+      j->delay = READY;
+    }
     bool small = small_waiter(j);
+    if (j->delay == READY) dependency = NULL;
     if (j->launch) {
       if (!notify_launch(j))
         continue;
@@ -863,7 +980,15 @@ static void schedule(Meter m) {
     nextProbe = 0;
     if (probe) {
       j->probe = runningProbe = blocked = true;
-      if (j->learned)
+      if (drain) {
+        Job *parent = find(jobs, nj, j->ppid);
+        // Do not renew a chain's preference indefinitely.
+        if (family.pid != parent->pid || family.birth != parent->birth || now >= family.until) {
+          family.pid = parent->pid;
+          family.birth = parent->birth;
+          family.until = now + 60;
+        }
+      } else if (j->learned)
         nextProbe = now + fmax(OBSERVE / 2, 4 * reserve(j) / (ramMiB / 64));
       probes++;
     }
@@ -878,6 +1003,8 @@ static void schedule(Meter m) {
     room = 0;
     if (probe || adjusted || safety || fill || reserve(j) > ramMiB / 16)
       spareSince = 0;
+    if (probe || adjusted || safety || fill || !small)
+      warningSince = 0;
     if (!small)
       observeUntil = now + OBSERVE;
     j->active = true;

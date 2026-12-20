@@ -106,7 +106,13 @@ An idle parent can be waiting for a child in the queue. Paused workers can also 
 
 When the queue is long and the Mac is responsive, a small worker (up to 1/32 of RAM) can resume each scan, about 0.2 seconds apart. When temperature is fair or a job needs compression savings to fit, the gap increases from 0.2 to 1.5 seconds as CPU rises from 65% to 95%. At 95% or above, DevQ stops relying on compression savings and spaces queued starts at least 1.5 seconds apart.
 
+**Elevated memory pressure.** When paging is quiet for 1.5 seconds and the Mac has room for at least two more small starts, Automatic mode can shorten the four-second gap to 0.4 seconds for small queued workers. The delay grows as CPU use rises. A large start, a probe or lost headroom resets this speedup.
+
 **Idle parents.** A sleeping process can hold up its own queued child. In Automatic mode, DevQ can use up to half the spare cache above the reserve against that parent's quiet nonresident memory. It subtracts compression savings first and caps the allowance at both the amount of swap in use and 1/16 of RAM. Check `Idle parent allowance` in `devq status`. The allowance disappears when the parent becomes busy, its last queued descendant leaves, or the Mac loses headroom.
+
+**Stalled scripts.** In Automatic mode, a script may be waiting for a paused child while its own memory keeps the queue over budget. After four stable seconds with no other managed work progressing, DevQ can resume one direct child. The oldest eligible dependency gets first choice. For up to one minute, follow-up checks from that same script get preference so it can finish and release memory. The original queue head keeps its place. These starts count under `Probes`.
+
+Recovery requires a responsive Mac, low CPU and paging, and enough cache for the child's estimated cost. At fair thermal pressure it must also preserve the full cache reserve. DevQ limits the allowance to quiet, nonresident parent memory after subtracting existing savings, capped by actual swap use. Critical memory pressure, heat and closed-lid protection still block starts.
 
 **Small starts above budget.** Automatic mode can try the first waiting worker after four healthy seconds with normal memory pressure, CPU below 65%, low paging, responsive scheduling and spare cache for twice its reservation. Browser and Git launch requests and optional hints never qualify. The `Probes` count includes these starts.
 

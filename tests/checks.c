@@ -790,6 +790,177 @@ static void test_automation(void) {
   assert(!automated_root(a, false));
   puts("PASS detached automation requires headless and a control pipe, excluding browser helpers");
 }
+static void test_warning_spacing(void) {
+  ramMiB = 49152;
+  cores = 15;
+  cfg = defaults(cores, ramMiB);
+  Meter m = {.pressure = 2, .budget = 33178, .cache = 13120, .cpu = .24, .load = 7.9,
+             .swap = .1, .lag = 3.3, .uncompressed = 40000, .compressed = 20000};
+  Job j = {.held = true, .mem = 56, .estimateMem = 573, .position = 1};
+  now = 100;
+  observeUntil = spareSample = warningSince = parentCredit = 0;
+  account_cold(m, 28000);
+  for (int i = 0; i <= 6; i++) {
+    now += .25;
+    lastAdmission = now - .5;
+    track_headroom(m, 34, false);
+    assert(capacity(m, 41400, 517, 1, 1, false, &j) == (i == 6 ? READY : PACE));
+    assert(j.spacing == (i == 6 ? .4 : 4));
+  }
+  assert(capacity(m, 48000, 517, 1, 1, false, &j) == MEMORY);
+  assert(capacity(m, 46000, 517, 1, 1, false, &j) == PACE);
+  lastAdmission = now;
+  assert(capacity(m, 41400, 517, 1, 1, false, &j) == PACE);
+  lastAdmission = now - .5;
+  for (int i = 0; i < 17; i++) {
+    Meter v = m;
+    Job worker = j;
+    warningSince = now - 2;
+    spareSample = now - .25;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.swap = cfg.lowSwap / 10; break;
+    case 2: v.lag = cfg.goodLag; break;
+    case 3: v.power.thermal = SERIOUS; break;
+    case 4: v.power.lidSleep = true; break;
+    case 5: v.cpu = .72; break;
+    case 6: v.cache = cfg.cache + 100; break;
+    case 7: v.level = .1; break;
+    case 8: v.load = cfg.lowLoad; break;
+    case 9: worker.estimateMem = ramMiB / 16; break;
+    case 10: worker.launch = true; break;
+    case 11: worker.pending = true; break;
+    case 12: spareSample = now - 2; break;
+    case 13: worker.held = false; break;
+    case 14: worker.probe = true; break;
+    }
+    track_headroom(v, i == 15 ? 1 : 34, i == 16);
+    assert(capacity(v, 41400, reserve(&worker) - worker.mem, 1, 1, false, &worker) != READY);
+  }
+  puts("PASS warning pressure allows paced small starts with sustained budget and cache headroom");
+}
+
+static void test_dependency_progress(void) {
+  ramMiB = 49152;
+  cores = 15;
+  cfg = defaults(cores, ramMiB);
+  Meter m = {.ram = ramMiB, .pressure = 2, .cpu = .16, .lag = 3.1, .load = 6,
+             .cache = 7500, .budget = 33900, .usedSwap = 25500, .swap = .7,
+             .uncompressed = 40000, .compressed = 21000};
+  now = 600;
+  Job parent = {.pid = 8, .birth = 1, .guarded = true, .material = true, .active = true,
+                .mem = 4400, .cold = 4300, .waitingChild = true, .last = now};
+  Job child = {.pid = 98, .ppid = 8, .birth = 2, .held = true, .mem = 150, .peakMem = 150,
+               .eligible = true, .material = true, .queued = now - 420, .last = now};
+  parentCredit = 0;
+  assert(dependency_fits(&child, &parent, m, 42700, 43000, 19000));
+  Meter fair = m;
+  fair.power.thermal = FAIR;
+  fair.cache = cfg.cache + ramMiB / 64;
+  assert(dependency_fits(&child, &parent, fair, 42700, 43000, 19000));
+  fair.cache--;
+  assert(!dependency_fits(&child, &parent, fair, 42700, 43000, 19000));
+  parentCredit = 1000;
+  account_cold(m, 40000);
+  assert(coldCredit == 20000 && dependency_savings(m, 10000) == 5750);
+  fair = m;
+  fair.usedSwap = 1000;
+  assert(!dependency_fits(&child, &parent, fair, 33900, 43000, 19000));
+  parentCredit = 0;
+  for (int i = 0; i < 21; i++) {
+    Meter v = m;
+    Job p = parent, j = child;
+    switch (i) {
+    case 0: v.manual = true; break;
+    case 1: v.pressure = 4; break;
+    case 2: v.power.thermal = SERIOUS; break;
+    case 3: v.power.lidSleep = true; break;
+    case 4: v.swap = cfg.lowSwap / 10; break;
+    case 5: v.cache = cfg.cache / 2; break;
+    case 6: v.lag = cfg.goodLag; break;
+    case 7: v.cpu = .65; break;
+    case 8: v.load = cfg.lowLoad; break;
+    case 9: v.usedSwap = 200; break;
+    case 10: p.waitingChild = false; break;
+    case 11: p.cold = 0; break;
+    case 12: p.birth = j.birth; break;
+    case 13: p.pid++; break;
+    case 14: j.last--; break;
+    case 15: j.pending = true; break;
+    case 16: j.sessionLeader = true; break;
+    case 17: j.estimateMem = 5000; break;
+    case 18: j.guarded = true; break;
+    case 19: j.launch = true; break;
+    case 20: v.level = 1; v.cause = COOLING; break;
+    }
+    assert(!dependency_fits(&j, &p, v, 42700, 43000, 19000));
+  }
+  assert(!dependency_fits(&child, &parent, m, 42700, 25000, 19000));
+  Meter tight = m;
+  tight.cache = 5100;
+  setlevel(&tight);
+  assert(tight.cause == CACHE && tight.level > 0);
+  Job warm = child;
+  warm.peakMem = warm.mem = 4000;
+  warm.resident = 3300;
+  assert(dependency_fits(&warm, &parent, tight, 49000, 43000, 19000));
+  warm.resident = 0;
+  assert(!dependency_fits(&warm, &parent, tight, 49000, 43000, 19000));
+  puts("PASS dependency recovery accounts for warm pages, holds every protection and avoids double credit");
+
+  // Exercise real scheduling with extinct synthetic lifetimes, never signal a live worker.
+  int cwd = open(".", O_RDONLY);
+  char dir[] = "/tmp/devq-sandbox-chain-XXXXXX";
+  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
+  lastAdmission = now - 20;
+  unsigned long before = probes;
+  for (int i = 0; i < 9; i++) {
+    jobs[i] = parent;
+    jobs[i].pid = 100 + i;
+    jobs[i].priority = true;
+  }
+  jobs[9] = (Job){.guarded = true, .priority = true, .active = true, .material = true,
+                  .mem = 21000};
+  for (int i = 10; i <= 12; i++) {
+    jobs[i] = child;
+    jobs[i].pid = getpid();
+    jobs[i].ticket = i - 9;
+    jobs[i].priority = true;
+    jobs[i].ppid = i == 10 ? 1 : 100 + i - 11;
+    jobs[i].predictionRevision = learnedRuns;
+  }
+  jobs[10].estimateMem = 4854;
+  nj = 13;
+  for (int step = 0; step <= 21; step++) {
+    now = 600 + .2 * step;
+    for (int k = 0; k < nj; k++) jobs[k].last = now;
+    schedule(m);
+    if (step < 20) assert(nWaiting == 3);
+  }
+  assert(nWaiting == 2 && jobs[10].held && jobs[11].probe && jobs[11].active && jobs[12].held);
+  assert(probes == before + 1 && line[0] == jobs + 10);
+  for (int step = 0; step < 50; step++) {
+    now += .2;
+    for (int k = 0; k < nj; k++) jobs[k].last = now;
+    schedule(m);
+    assert(nWaiting == 2 && jobs[12].held);
+  }
+  jobs[11] = jobs[12];
+  jobs[12].ppid = 100;
+  jobs[12].ticket = 4;
+  for (int step = 0; step < 23; step++) {
+    now += .2;
+    for (int k = 0; k < nj; k++) jobs[k].last = now;
+    schedule(m);
+  }
+  assert(probes == before + 2 && jobs[11].held && jobs[12].active && jobs[12].probe);
+  assert(jobs[10].held && line[0] == jobs + 10 && line[1] == jobs + 11);
+  assert(unlink("held") == 0 && fchdir(cwd) == 0 && rmdir(dir) == 0);
+  close(cwd);
+  nj = nWaiting = 0;
+  puts("PASS stalled queue drains a single parent chain, keeps the original head and serializes starts");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -893,6 +1064,8 @@ int main(void) {
   test_backfill();
   test_stalled_queue();
   test_headroom();
+  test_warning_spacing();
+  test_dependency_progress();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

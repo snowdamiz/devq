@@ -92,7 +92,7 @@ typedef struct {
   bool terminalWrapped, terminalObserve;
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
-  double estimateMem, estimateCPU, quietSince, cold;
+  double estimateMem, estimateCPU, quietSince, cold, resident;
   double blockedSince, fillLimit, spacing, probeSince;
   enum Delay delay;
   int position;
