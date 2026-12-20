@@ -75,9 +75,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     panel.delegate = self
     panel.cancel = { [weak self] in
       guard let self else { return }
-      if self.model.configuringJev {
-        self.model.configuringJev = false
-      } else if self.model.editing && !self.model.applying {
+      if self.model.editing && !self.model.applying {
         self.model.editing = false
       } else if !self.model.applying {
         self.dismiss()
@@ -109,7 +107,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.capture(URL(fileURLWithPath: args[2]), step: 0)
       }
     } else {
-      model.jev.start()
       panel.contentViewController = host
       if args.contains("--show") {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() }
@@ -159,16 +156,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     anchor = nil
     panel.orderOut(nil)
     model.floating = false
-    model.configuringJev = false
     if !model.applying { model.editing = false }
   }
 
   // Snapshot the real hosting view only. No desktop capture or fixture data.
   func capture(_ folder: URL, step: Int) {
-    let names = ["overview", "widget", "tuning", "light", "jev"]
+    let names = ["overview", "widget", "tuning", "light"]
     model.floating = step == 1
     renderWindow?.setContentSize(PanelPlacement.contentSize(floating: model.floating))
-    model.configuringJev = step == 4
     if step == 2 {
       model.edit()
       model.manual = true

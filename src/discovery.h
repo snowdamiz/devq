@@ -50,7 +50,7 @@ static void load_roots(void) {
       strlcpy(roots[nroots++], name, sizeof(roots[0]));
   fclose(f);
 }
-/* Roles only establish boundaries and exclusions. They never decide cost. */
+/* Ownership and safety checks are independent of the cost estimate. */
 static bool shell(const char *n) {
   return IS(n, "sh", "zsh", "bash", "fish", "dash", "ksh", "nu", "pwsh", "csh", "tcsh");
 }
@@ -161,9 +161,10 @@ static bool interactive_args(int ac, char **av) {
     if (IS(a, "--hot", "--inspect", "--watch", "--watchAll", "-w", "--help", "--version", "--stdio", "--lsp", "--serve",
            "--daemon", "--inspect-brk", "--ui", "--interactive", "--server", "--repl", "--listen",
            "--agent", "--mcp", "--resume", "--session", "--chat", "--agent-mode", "--continue",
-           "--remote-debugging-port", "--headless", "--remote-debugging-pipe") ||
+           "--remote-debugging-port", "--headless", "-headless", "--remote-debugging-pipe",
+           "-juggler-pipe", "-contentproc") ||
         HAS(a, "--inspect=") || HAS(a, "--watch=") || HAS(a, "--inspect-brk=") || HAS(a, "--session-id") ||
-        HAS(a, "--session=") || HAS(a, "--agent=") || HAS(a, "--headless="))
+        HAS(a, "--remote-debugging-port=") || HAS(a, "--session=") || HAS(a, "--agent=") || HAS(a, "--headless="))
       return true;
     if (i < 4 && (IS(a, "watch", "dev", "server", "serve", "start", "daemon", "app-server", "agent",
                      "chat", "repl", "mcp", "lsp") ||
@@ -215,9 +216,8 @@ static enum Scope scope(pid_t pid) {
   for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
     if ((fd[i].proc_fd == 1 || fd[i].proc_fd == 2) && fd[i].proc_fdtype == PROX_FDTYPE_PIPE)
       return BATCH;
-  // A CLI launched by a user service has no trusted agent ancestry. Only
-  // consider a developer tool here, never a GUI, terminal or system parent.
-  return p->kp_eproc.e_ppid > 1 ? INDIRECT : REVIEW;
+  // Without batch ownership, never park a worker. Ignore direct service children.
+  return p->kp_eproc.e_ppid > 1 ? INDIRECT : IGNORE;
 }
 /* Only leaf readers can be stopped. A writer, network transfer, hook or
    nested Git helper may already own a lock or be feeding a live protocol. */
@@ -271,75 +271,8 @@ static bool test_command(const char *exe, int ac, char **av) {
       return false;
   return true;
 }
-// One ordered argument stream for every image. No executable, extension,
-// subcommand or queue eligibility test selects which arguments to inspect.
-typedef struct {
-  char words[3072], package[64];
-  bool skipValue, incomplete;
-} LaunchFacts;
-static bool simple_name(const char *s, size_t capacity) {
-  return isalpha((unsigned char)*s) && strlen(s) < capacity &&
-         strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == strlen(s);
-}
-// Resolve the innermost package owning a module. Omit directories,
-// scope names and nested package-manager version or store identifiers.
-static void module_owner(LaunchFacts *f, const char *path) {
-  const char *segment = "node_modules/", *owner = NULL;
-  for (const char *p = path; (p = strstr(p, segment)); p += strlen(segment))
-    if (p == path || p[-1] == '/') owner = p + strlen(segment);
-  if (!owner) return;
-  if (*owner == '@') {
-    const char *slash = strchr(owner, '/');
-    if (!slash) return;
-    owner = slash + 1;
-  }
-  size_t size = strcspn(owner, "/");
-  if (owner[size] && size && size < sizeof(f->package)) {
-    char name[64] = {0};
-    memcpy(name, owner, size);
-    if (simple_name(name, sizeof(name))) strlcpy(f->package, name, sizeof(f->package));
-  }
-}
-// These are redactions, never indications of a process role. Drop inline
-// values, opaque strings, URLs, assignments, shell code and secret operands.
-static bool private_operand(const char *flag) {
-  const char *sensitive[] = {"password", "passwd", "secret", "token", "credential",
-                             "auth", "cookie", "header", "key", "bearer", "session-id"};
-  for (size_t i = 0; i < COUNT(sensitive); i++)
-    if (strcasestr(flag, sensitive[i])) return true;
-  return IS(flag, "-e", "-c", "-H", "-u", "-p", "--eval", "--command", "--data",
-            "--data-raw", "--data-binary", "--user", "--env", "--exec") ||
-         (flag[0] == '-' && flag[1] != '-' && strlen(flag) <= 5 && flag[strlen(flag) - 1] == 'c');
-}
-static void launch_word(LaunchFacts *f, const char *arg) {
-  if (f->skipValue) { f->skipValue = false; return; }
-  bool flag = arg[0] == '-';
-  if (!flag && strpbrk(arg, "=:\\\t\r\n\"'|;&$(){}<>")) return;
-  const char *name = flag ? arg : base(arg);
-  size_t n = strcspn(name, "=");
-  if (!n || n >= 128 || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-") < n)
-    return;
-  char word[128];
-  memcpy(word, name, n);
-  word[n] = 0;
-  if (flag && private_operand(word)) {
-    f->skipValue = !name[n];
-    return;
-  }
-  if (!flag && (!isalpha((unsigned char)*word) && !isdigit((unsigned char)*word) && *word != '_')) return;
-  if (!flag && (strspn(word, "0123456789.-") == n || (n >= 24 && !strchr(word, '.')) ||
-                !strncmp(word, "sk-", 3) || !strncmp(word, "ghp_", 4) ||
-                !strncmp(word, "eyJ", 3))) return;
-  if (flag && word[1] != '-' && n > 8 && strspn(word + 1, "abcdefghijklmnopqrstuvwxyz-") != n - 1) return;
-  size_t used = strlen(f->words);
-  if (used + !!used + n >= sizeof(f->words)) { f->incomplete = true; return; }
-  if (!flag && !f->package[0]) module_owner(f, arg);
-  if (used) f->words[used++] = ' ';
-  memcpy(f->words + used, word, n + 1);
-}
 // A parent awaiting service heartbeats can time out if its IPC peer is
 // stopped. Standard streams alone are common on independent batch jobs.
-// This is a control veto only. Jev still decides the role of both processes.
 static bool heartbeat_ipc(pid_t pid, int ac, char **av) {
   bool ping = false, service = false;
   for (int i = 1; i < ac && !EQ(av[i], "--"); i++) {
@@ -358,7 +291,21 @@ static bool heartbeat_ipc(pid_t pid, int ac, char **av) {
   }
   return input && output;
 }
-static bool read_arguments(Job *j, const char *path, bool browser, LaunchFacts *facts) {
+typedef struct {
+  bool headless, pipe, helper, operands;
+} Automation;
+static void automation_option(Automation *a, const char *arg) {
+  if (a->operands) return;
+  if (EQ(arg, "--")) { a->operands = true; return; }
+  a->headless |= IS(arg, "-headless", "--headless") || !strncmp(arg, "--headless=", 11);
+  a->pipe |= IS(arg, "--remote-debugging-pipe", "-juggler-pipe");
+  a->helper |= !strncmp(arg, "--type=", 7) || IS(arg, "--type", "-contentproc");
+}
+static bool automated_root(Automation a, bool orphan) {
+  // After reparenting we lose the launcher. Require two independent signals.
+  return !a.helper && (orphan ? a.headless && a.pipe : a.headless || a.pipe);
+}
+static bool identify(Job *j, const char *path, bool browser) {
   static char buf[1048576];
   char *av[48];
   int n = 0, ac = 0;
@@ -372,30 +319,21 @@ static bool read_arguments(Job *j, const char *path, bool browser, LaunchFacts *
     p++;
   while (p < end && !*p)
     p++;
-  bool headless = false, pipeMode = false, helper = false, operands = false;
+  Automation automation = {0};
   while (p < end && ac < n) {
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q)
       break;
-    if (facts && (ac || !EQ(base(p), base(path)))) launch_word(facts, p);
-    if (browser && ac > 0) {
-      if (EQ(p, "--")) operands = true;
-      if (!operands) {
-        headless |= IS(p, "-headless", "--headless") || !strncmp(p, "--headless=", 11);
-        pipeMode |= EQ(p, "--remote-debugging-pipe");
-      }
-      if (!strncmp(p, "--type=", 7) || EQ(p, "-contentproc"))
-        helper = true;
-    }
+    if (browser && ac > 0)
+      automation_option(&automation, p);
     if (ac < (int)COUNT(av))
       av[ac] = p;
     ac++;
     p = q + 1;
   }
-  if (facts || browser) {
+  if (browser) {
     memset_s(buf, sizeof(buf), 0, len);
-    if (facts) return ac > 0 && ac == n;
-    return ac > 0 && !helper && (headless || pipeMode);
+    return ac > 0 && ac == n && automated_root(automation, j->ppid == 1);
   }
   bool complete = ac == n && ac <= (int)COUNT(av);
   if (ac > (int)COUNT(av))
@@ -414,25 +352,19 @@ static bool read_arguments(Job *j, const char *path, bool browser, LaunchFacts *
     j->image = tag(path, strlen(path));
     uint64_t shape = signature(j->exe, ac, av);
     j->key = local_key(j->pid, shape);
-    j->completeArgs = complete;
   }
   memset_s(buf, sizeof(buf), 0, len);
   return ok;
 }
-static bool identify(Job *j, const char *path, bool browser) {
-  return read_arguments(j, path, browser, NULL);
-}
-static bool socket_state(pid_t pid, bool ifUnknown) {
+static bool connected(pid_t pid) {
   struct proc_fdinfo fd[256];
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));
-  if (bytes <= 0) return ifUnknown;
-  if (bytes >= (int)sizeof(fd) && ifUnknown) return true;
+  if (bytes <= 0 || bytes >= (int)sizeof(fd)) return true;
   for (int i = 0; i < bytes / (int)sizeof(*fd); i++)
     if (fd[i].proc_fdtype == PROX_FDTYPE_SOCKET && fd[i].proc_fd > 2)
       return true;
   return false;
 }
-static bool connected(pid_t pid) { return socket_state(pid, true); }
 static int cmp(const void *a, const void *b) {
   const Job *x = a, *y = b;
   if (x->birth != y->birth)

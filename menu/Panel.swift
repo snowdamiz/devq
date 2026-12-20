@@ -244,8 +244,6 @@ struct PopoverView: View {
           Text("\(snap.learned) local patterns")
           Divider()
         }
-        Button("Jev roles…") { model.configuringJev = true }
-        Divider()
         Button("Open DevQ folder") { NSWorkspace.shared.open(Local.directory) }
         Button("Open guide") {
           NSWorkspace.shared.open(Local.home.appendingPathComponent(".local/share/devq/README.md"))
@@ -303,9 +301,7 @@ struct PopoverView: View {
   }
   var body: some View {
     Group {
-      if model.configuringJev {
-        JevSettings(controller: model.jev, snapshot: model.current) { model.configuringJev = false }
-      } else if model.editing, let policy = model.policy {
+      if model.editing, let policy = model.policy {
         Tuning(model: model, policy: policy)
       } else {
         overview

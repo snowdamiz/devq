@@ -44,28 +44,6 @@ import Foundation
       """
     let s = Snapshot(input)
     precondition(s.completedPerMinute == nil)
-    precondition(s.jevScanned == nil && s.jevAnswered == nil && s.jevQueued == nil && s.jevProtected == nil)
-    let impact = Snapshot(input.replacingOccurrences(of: "Released 0",
-      with: "Released 7   Jev mode observe   Jev scanned 16   Jev answered 0   Jev queued 2   Jev protected 3" +
-        "   Jev workers 0   Jev uncertain 0   Jev overflow 1   Jev eligible 12   Jev timeouts 3   Completed/min 4"))
-    precondition(impact.jevMode == "observe" && impact.jevScanned == 16 && impact.jevAnswered == 0 && impact.completedPerMinute == 4)
-    precondition(impact.jevQueued == 2 && impact.jevProtected == 3)
-    precondition(s.jevEligible == nil)
-    precondition(impact.jevEligible == 12 && impact.jevWorkers == 0 && impact.jevOverflow == 1 &&
-      impact.jevUncertain == 0 && impact.jevTimeouts == 3 && impact.jevImpactHelp.contains("12 workers"))
-    print("PASS Jev classification counts distinguish zero from an older controller")
-    let live = Snapshot(input.replacingOccurrences(of: "Released 0", with:
-      "Released 7   Jev mode apply   Jev scanned 520   Jev answered 519   Jev workers 6" +
-      "   Jev browsers 1   Jev uncertain 16   Jev protected 1502"))
-    precondition(live.liveRoles?.development == 7 && live.liveRoles?.protected == 496)
-    precondition(live.liveRoles?.pending == 1 && live.liveRoles?.uncertain == 16)
-    var unavailable = live
-    unavailable.online = false
-    precondition(unavailable.liveRoles == nil && impact.liveRoles == nil)
-    unavailable = live
-    unavailable.jevAnswered = 700
-    precondition(unavailable.liveRoles == nil)
-    print("PASS live roles include automated browsers and exclude cached and cumulative counts")
     func rate(_ text: String) -> Int? {
       Snapshot(input.replacingOccurrences(of: "Released 0", with: "Released 7   Completed/min \(text)")).completedPerMinute
     }

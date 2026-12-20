@@ -118,8 +118,7 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
          current.image == j->image && current.key == j->key;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
-  return !dry && !j->guarded && !j->rolePending &&
-         (!(jevApply || j->rolePromoted) || (j->rolePromoted && valid_promotion(j))) &&
+  return !dry && !j->guarded &&
          !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
          !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) && terminal_target(j, b) &&
          b->pbi_ppid == (unsigned)j->ppid &&
@@ -128,16 +127,16 @@ static bool valid_target(Job *j, struct proc_bsdinfo *b) {
 static bool can_park(Job *j) {
   struct proc_bsdinfo b;
   if (!j->eligible || j->priorityOnly || j->active || j->observing || !j->material ||
-      j->wasParent || j->child || !valid_target(j, &b) || connected(j->pid))
+      j->wasParent || !valid_target(j, &b) || connected(j->pid))
     return false;
   /* Recheck mode immediately before a stop. The same image can exec
      again with interactive arguments without changing its PID or birth. */
-  if (j->gitReader || j->detachedTest || j->rolePromoted) {
+  if (!j->terminalParent) {
     Job current = *j;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (!j->key || proc_pidpath(j->pid, path, sizeof(path)) <= 0 || !identify(&current, path, false) ||
         current.attachedIPC || current.key != j->key || current.detachedTest != j->detachedTest ||
-        current.gitReader != j->gitReader || (j->rolePromoted && !valid_promotion(&current)))
+        current.gitReader != j->gitReader)
       return false;
   }
   int children[16];
@@ -156,7 +155,6 @@ static bool park(Job *j) {
     return false;
   }
   queued++;
-  if (j->rolePromoted) jevQueued++;
   return true;
 }
 static void priority(Job *j) {
@@ -245,9 +243,8 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     if (p->kp_eproc.e_ppid == getppid())
       s = BATCH;
 #endif
-    if (s == IGNORE || (s == REVIEW && !jevApply))
+    if (s == IGNORE)
       return false;
-    j->launchScope = s;
     j->pid = pid;
     j->ppid = (pid_t)b->pbi_ppid;
     j->birth = birthof(b);
@@ -283,14 +280,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->guarded |= !j->learnable || j->terminalObserve;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
-    if (j->terminalParent && !jevApply) j->guarded = true;
-    if (j->guarded || jevApply) {
-      j->priorityOnly = true;
-      j->eligible = false;
-    }
-    j->rolePending = jevApply && !j->guarded;
   }
-  jev_decide(j);
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
   if (dt <= 0 || dt >= 2)
@@ -306,8 +296,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
   j->peakMem = fmax(j->peakMem, j->mem);
   j->consumed = seconds;
   j->last = now;
-  if (j->rolePending) j->observing = true;
-  else if (j->seeded || j->learned || now - j->started >= OBSERVE) j->observing = false;
+  if (j->seeded || j->learned || now - j->started >= OBSERVE) j->observing = false;
   if (!j->observing) {
     j->material |= expensive(fmax(j->estimateMem, j->peakMem), fmax(j->estimateCPU, j->peakCPU));
     if (!j->material)
@@ -414,17 +403,20 @@ static void collect(void) {
     completed_minute(completion_second(), exits);
   if (dirty || journalDirty)
     journal();
-  for (int i = 0; i < nj; i++)
-    jobs[i].waitingChild = false;
+  // A hinted parent and child can both qualify in their first scan. Mark
+  // every parent first so a child seen first cannot bypass admission.
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    j->child = false;
+    j->waitingChild = false;
     if (!j->wasParent && child_present(j->pid)) {
       j->wasParent = true;
       j->guarded = true;
       j->eligible = false;
       j->priorityOnly = true;
     }
+  }
+  for (int i = 0; i < nj; i++) {
+    Job *j = jobs + i;
     pid_t pp = j->ppid;
     for (int depth = 0; depth < 48 && pp > 1; depth++) {
       Job *parent = find(jobs, nj, pp);
@@ -437,10 +429,6 @@ static void collect(void) {
       }
       if (parent && j->held && !j->pending && j->last == now)
         parent->waitingChild = true;
-      if (parent && parent->material && !parent->priorityOnly) {
-        j->child = true;
-        break;
-      }
       struct kinfo_proc *a = lookup(pp);
       if (!a)
         break;
@@ -460,7 +448,7 @@ static void collect(void) {
 static double reserve(Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
-  if (j->guarded || j->priorityOnly || j->child)
+  if (j->guarded || j->priorityOnly)
     return j->mem;
   if (j->probe && !j->learned && now - j->admitted < 4)
     return fmax(j->mem, ramMiB / 64);
@@ -674,7 +662,7 @@ static bool probe_ready(Job *j, Meter m, bool running) {
                  j->estimateMem == 0 && j->peakMem >= j->mem && j->peakMem <= limit / 2 &&
                  now - j->queued >= OBSERVE && m.power.thermal == NOMINAL;
   if (j->delay != MEMORY || !j->held || j->seeded || j->launch || j->pending ||
-      j->guarded || j->priorityOnly || j->child || j->last != now || j->mem <= 0 ||
+      j->guarded || j->priorityOnly || j->last != now || j->mem <= 0 ||
       (!sampled && (!j->learned || j->estimateMem <= 0 || reserve(j) > limit)) ||
       m.cache < cfg.cache + 2 * (sampled ? limit : reserve(j)) || running || !recovering(m)) {
     j->probeSince = 0;
@@ -721,14 +709,13 @@ static void schedule(Meter m) {
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (j->roleExcluded) continue;
     bool sleepingParent = j->waitingChild && j->guarded && !j->held &&
                           j->last == now && j->cold > 0;
     if (sleepingParent)
       parents += j->cold;
     runningProbe |= j->probe && !sleepingParent;
     resident += j->mem;
-    if (!j->held && (j->guarded || j->priorityOnly || j->child))
+    if (!j->held && (j->guarded || j->priorityOnly))
       cold += j->cold;
     if (j->observing || !j->material) {
       used += j->mem;
@@ -737,7 +724,7 @@ static void schedule(Meter m) {
     }
     if (j->pending)
       continue;
-    if (j->priorityOnly || j->child || !j->eligible) {
+    if (j->priorityOnly || !j->eligible) {
       if (j->held) {
         if (!release(j))
           continue;
@@ -778,7 +765,7 @@ static void schedule(Meter m) {
     if (j->held) {
       used += j->mem;
       cold += held_cold(j);
-    } else if (j->roleExcluded || j->active || !j->material || j->observing)
+    } else if (j->active || !j->material || j->observing)
       continue;
     if (!j->ticket) {
       /* Interleave new arrivals within the scan by birth, preserving socket

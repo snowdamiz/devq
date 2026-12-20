@@ -89,6 +89,19 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-coverage-') as tmp:
         assert all(why(str(pid))['state'] == 'clear' for pid in (watcher, service))
         print('PASS three detached tests queued, unrelated session and watch mode untouched', flush=True)
 
+        # Same disposable executable, different launch evidence. The original
+        # launcher has exited before we inspect these process groups.
+        debug = orphan('idle', '--remote-debugging-port=9222')
+        single = orphan('idle', '--headless')
+        renderer = orphan('idle', '--headless', '--remote-debugging-pipe', '--type=renderer')
+        engine = orphan('idle', '--headless=new', '--remote-debugging-pipe')
+        wait(lambda: any(row.split()[0] == str(engine) and 'tree' in row and 'parent 1]' in row
+                         for row in status().splitlines() if row.strip()))
+        assert all(f'{pid}  accounted' not in status() for pid in (debug, single, renderer))
+        assert all(why(str(pid))['state'] == 'clear' for pid in (engine, debug, single, renderer))
+        expect(*tests)
+        print('PASS orphan automation is accounted once, single flags and renderers stay out', flush=True)
+
         reader = start(git, '-C', '.', 'log')
         expect(*tests, reader.pid)
         commit = start(git, 'commit')

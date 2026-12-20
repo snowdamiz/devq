@@ -34,15 +34,6 @@ typedef struct {
 } DisplaySample;
 static DisplaySample displayed[COUNT(pidmap)];
 
-/* Local resource accounting can include unclassified work. It only appears
-   as a job after a Jev decision or actual DevQ admission in Apply mode. */
-static bool display_job(const Job *j) {
-  if (j->roleExcluded) return false;
-  if (!jevApply || j->managed || j->held) return true;
-  JevRole role = role_for(observed_key(j));
-  return role.score >= 700 && (worker_role(role) || role.kind == 's' || role.kind == 'a');
-}
-
 /* Use the same reporting interval for tracked jobs and all other measurable
    processes, including those below the eight visible rows. Unobserved work
    (other accounts, exited processes, first samples) stays unassigned. */
@@ -72,7 +63,7 @@ static Shares activity(Meter m, Other top[8]) {
       elapsed = r.ri_user_time;
     *before = (DisplaySample){r.ri_proc_start_abstime, r.ri_user_time, current};
     Job *job = find(jobs, nj, pid);
-    if (treeOf[pid] || (job && display_job(job))) {
+    if (treeOf[pid] || job) {
       jobTime += elapsed * tickSeconds;
       continue;
     }
@@ -123,22 +114,27 @@ static const char *protection(Meter m) {
     return "lid";
   return m.cause == COOLING ? "cooling" : "none";
 }
-// Combine a structured command with its sole attached, observed helper
-// for presentation. Scheduling and resource accounting remain per PID.
+// Show a guarded parent and its only attached, passive leaf together.
+// Count all direct children, including those outside the job list. This
+// affects presentation only. Scheduling and resource charges stay per PID.
 static void group_helpers(int *links) {
+  static pid_t only[COUNT(pidmap)];
+  memset(only, 0, sizeof(only));
+  for (unsigned i = 0; i < count; i++) {
+    pid_t pp = procs[i].kp_eproc.e_ppid;
+    if (pp <= 1 || (unsigned)pp >= COUNT(only) || procs[i].kp_proc.p_stat == SZOMB) continue;
+    only[pp] = only[pp] ? -1 : procs[i].kp_proc.p_pid;
+  }
   for (int i = 0; i < nj; i++) links[i] = 0;
-  if (!jevApply || !jevContext) return;
   for (int i = 0; i < nj; i++) {
     Job *parent = jobs + i;
-    if (!parent->wasParent || !parent->guarded || parent->held || parent->roleExcluded) continue;
-    uint64_t key = observed_key(parent);
-    if (!key || !jevIds[parent->pid].helper) continue;
-    Job *child = find(jobs, nj, jevIds[parent->pid].helper);
+    if (!parent->wasParent || !parent->guarded || parent->held || parent->managed ||
+        (unsigned)parent->pid >= COUNT(only) || only[parent->pid] <= 1) continue;
+    Job *child = find(jobs, nj, only[parent->pid]);
     if (!child || child->ppid != parent->pid || child->sessionLeader || child->wasParent ||
-        child->roleExcluded || child->held || child->managed || child->eligible ||
+        child->held || child->managed || child->eligible ||
+        (!child->guarded && (child->observing || child->material)) ||
         (!parent->material && !child->material)) continue;
-    JevRole a = role_for(key), b = role_for(observed_key(child));
-    if (!worker_role(a) || !worker_role(b) || a.score < 700 || b.score < 700) continue;
     links[i] = (int)(child - jobs) + 1;
     links[child - jobs] = -1;
   }
@@ -152,7 +148,7 @@ static void status(FILE *out, Meter m) {
   int waiting = nWaiting, active = 0, bg = 0, guard = 0, watch = 0, light = 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (links[i] < 0 || j->held || !display_job(j))
+    if (links[i] < 0 || j->held)
       continue;
     if (links[i] > 0)
       guard++;
@@ -170,7 +166,7 @@ static void status(FILE *out, Meter m) {
   double charged = browserMem;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
-    if (!j->roleExcluded) charged += j->active && j->material ? reserve(j) : j->mem;
+    charged += j->active && j->material ? reserve(j) : j->mem;
   }
   Other top[8] = {0};
   Shares share = activity(m, top);
@@ -206,12 +202,8 @@ static void status(FILE *out, Meter m) {
   fprintf(out,
           "Managed %d   Waiting %d   Priority only %d   Queued since start %lu   Released %lu   "
           "Safety releases %lu   Backfilled %lu   Adjusted hints %lu   Probes %lu   "
-          "Jev mode %s   Jev scanned %d   Jev answered %d   Jev workers %d   Jev browsers %d   Jev uncertain %d   "
-          "Jev overflow %d   Jev queued %lu   Jev protected %lu   Jev eligible %lu   "
-          "Jev timeouts %lu   Completed/min %u\n",
+          "Completed/min %u\n",
           active, waiting, bg, queued, released, expired, backfilled, adjustedHints, probes,
-          jevApply ? "apply" : jevEnabled ? "observe" : "off", jevScanned, jevAnswered, jevWorkers, jevBrowsers,
-          jevUncertain, jevOverflow, jevQueued, jevExcluded, jevEligible, jevTimeouts,
           completed_minute(completion_second(), 0));
   fprintf(out,
           "Observing %d   Light %d   Accounted %d   Patterns %d   New observations %u   Optional "
@@ -235,7 +227,7 @@ static void status(FILE *out, Meter m) {
               j->pid, "accounted", j->cpu + child->cpu, j->mem + child->mem, "family", 0, j->exe, j->pid);
       continue;
     }
-    if (links[i] < 0 || j->held || !display_job(j) || (!dry && !j->material && !j->observing))
+    if (links[i] < 0 || j->held || (!dry && !j->material && !j->observing))
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
             j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);

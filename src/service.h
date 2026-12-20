@@ -97,13 +97,7 @@ int main(int argc, char **argv) {
     }
     errors = 0;
     Meter m = measure(lag);
-    if (!dry) {
-      jev_refresh(m);
-      jev_scan();
-    }
     collect();
-    if (!dry)
-      jev_publish();
     previousScan = scan;
     schedule(m);
     if (dry && now - booted >= OBSERVE + .3) {
@@ -164,7 +158,6 @@ int main(int argc, char **argv) {
       close(listener);
       unlink(endpoint.sun_path);
     }
-    unlink("jev-live-v1");
     unlink("status");
     unlink("waiting");
   }

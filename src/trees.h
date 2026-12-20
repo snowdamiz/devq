@@ -56,8 +56,8 @@ static bool measure_process(pid_t pid, struct rusage_info_v2 r, double *cpu, dou
   return true;
 }
 
-/* In Apply mode only Jev can identify a browser. Independently require an
-   automation launch and a verified parent before combining process costs. */
+/* Count a verified automation tree once, even after its launcher exits.
+   This path never changes priority and never sends process signals. */
 static void collect_browsers(void) {
   nBrowsers = 0;
   browserMem = browserCPU = browserCold = 0;
@@ -65,15 +65,12 @@ static void collect_browsers(void) {
   for (unsigned i = 0; i < count && nBrowsers < MAXJ; i++) {
     struct kinfo_proc *p = procs + i;
     pid_t pid = p->kp_proc.p_pid, parent = p->kp_eproc.e_ppid;
-    if (pid <= 1 || (unsigned)pid >= COUNT(treeOf) || parent <= 1 ||
+    if (pid <= 1 || (unsigned)pid >= COUNT(treeOf) || parent < 1 ||
         p->kp_proc.p_stat == SZOMB || (p->kp_proc.p_flag & (P_TRACED | P_CONTROLT)) ||
         protected_name(p->kp_proc.p_comm))
       continue;
-    if (jevApply) {
-      const JevIdentity *id = jevIds + pid;
-      JevRole role = role_for(id->key);
-      if (id->seen != now || role.kind != 'a' || role.score < 700) continue;
-    }
+    if (parent == 1 && !(p->kp_eproc.e_flag & EPROC_SLEADER))
+      continue;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(pid, path, sizeof(path)) <= 0 || system_path(path) ||
         HAS(path, ".app/Contents/Frameworks/") ||
@@ -88,14 +85,13 @@ static void collect_browsers(void) {
 #endif
     // An automated browser can detach from its launching terminal. Only
     // accept the direct verified agent parent for this accounting path.
-    if (scope(pid) != BATCH) {
+    if (parent != 1 && scope(pid) != BATCH) {
       struct proc_bsdinfo launcher;
       bool wrapped, observe;
       if (!info(parent, &launcher) || (launcher.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) ||
           !agent_terminal(&launcher, &wrapped, &observe)) continue;
     }
-    if (jevApply && jevIds[pid].image != tag(path, strlen(path))) continue;
-    Job candidate = {.pid = pid};
+    Job candidate = {.pid = pid, .ppid = parent};
     if (!identify(&candidate, path, true))
       continue;
     BrowserTree *tree = &browsers[nBrowsers++];

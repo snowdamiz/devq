@@ -767,132 +767,30 @@ static void test_coverage(void) {
   puts("PASS Git admission modes, detached tests and bounded user/system CPU attribution");
 }
 
-static void test_roles(void) {
-  JevRole worker = {.key = 11, .until = time(NULL) + 60, .kind = 'w', .score = 750};
-  assert(role_allows(BATCH, worker) && !role_allows(INDIRECT, worker));
-  worker.score = 900;
-  assert(role_allows(INDIRECT, worker) && !role_allows(REVIEW, worker));
-  worker.score = 950;
-  assert(role_allows(REVIEW, worker) && !role_allows(IGNORE, worker));
-  for (const char *p = "sipaou"; *p; p++)
-    assert(!role_allows(BATCH, (JevRole){.kind = *p, .score = 1000}));
-  assert(!role_allows(BATCH, (JevRole){0}));
-  puts("PASS only sufficiently confident Jev worker and build roles can authorize control");
-  Job j = {.pid = 12, .ppid = 10, .image = 4, .birth = 42, .key = 9, .rolePending = true,
-           .completeArgs = true, .launchScope = BATCH, .started = now, .exe = "rustc"};
-  jevIds[12] = (JevIdentity){.birth = 42, .parent = 10, .seen = now, .key = 11, .image = 4};
-  jevApply = true;
-  jev_decide(&j);
-  assert(j.rolePending && !j.eligible && !display_job(&j));
-  roles[0] = (JevRole){.key = 11, .kind = 'u', .score = 999, .until = time(NULL) + 120};
-  roleCount = 1;
-  assert(!display_job(&j));
-  roles[0] = worker;
-  Job late = j, guarded = j, reused = j, refused = j;
-  late.started -= 5;
-  guarded.guarded = true;
-  reused.birth++;
-  jev_decide(&late);
-  jev_decide(&guarded);
-  jev_decide(&reused);
-  assert(!late.eligible && !guarded.eligible && !reused.eligible);
-  jev_decide(&j);
-  assert(j.eligible && valid_promotion(&j) && display_job(&j));
-  roles[0].kind = 'p';
-  jev_decide(&refused);
-  assert(!refused.eligible && refused.guarded && !valid_promotion(&j));
-  assert(!display_job(&refused));
-  puts("PASS unreviewed, uncertain and personal processes stay outside Jobs in Apply mode");
-  roles[0] = worker;
-  roles[0].until = time(NULL) - 1;
-  assert(!valid_promotion(&j));
-  jevApply = false;
-  roleCount = 0;
-  puts("PASS role changes, PID reuse, expiry and late replies never grant control");
-  char name[256];
-  basename_only(name, "/private/projects/Unseen Tool");
-  assert(EQ(name, "Unseen Tool"));
-  basename_only(name, "/tmp/unsafe\nname");
-  assert(EQ(name, "unknown"));
-  char *watch[] = {"never-seen", "--watch"};
-  assert(interactive_args(2, watch));
-  puts("PASS private paths and control characters stay out of the classification feed");
-}
-
-static void test_jev_context(void) {
-  assert(!sampleCount);
-  JevSample a = {.key = 11, .owner = 1, .shape = 10, .publishAfter = now + .35};
-  assert(remember(&a));
-  coalesce_launch(11, 12, 2, 10);
-  coalesce_launch(11, 12, 1, 20);
-  assert(sampleCount == 1);
-  coalesce_launch(11, 12, 1, 10);
-  assert(!sampleCount);
-  assert(remember(&a));
-  a.owner = 2;
-  assert(remember(&a));
-  coalesce_launch(11, 12, 1, 10);
-  assert(sampleCount == 1 && !samples[0].owner);
-  samples[0].owner = 1;
-  samples[0].published = true;
-  coalesce_launch(11, 12, 1, 10);
-  assert(sampleCount == 1);
-  sampleCount = 0;
-  puts("PASS startup coalescing preserves shared inputs, changed projects, new identities and delivered evidence");
-  const char *args[] = {"--brand-new", "verify", "pipeline", "/repo/a/source.unlisted",
-                        "-q", "--custom=value", "--", "more", "--watch"};
-  LaunchFacts facts = {0};
-  for (size_t i = 0; i < COUNT(args); i++) launch_word(&facts, args[i]);
-  assert(EQ(facts.words, "--brand-new verify pipeline source.unlisted -q --custom -- more --watch"));
-  JevSample sample = {.launch = facts, .activity = "000000"};
-  uint64_t key = jev_key(&sample, 9, 8, 7);
-  assert(key != jev_key(&sample, 9, 8, 6));
-  launch_word(&sample.launch, "extra");
-  assert(key != jev_key(&sample, 9, 8, 7));
-  sample.launch = facts;
-  strcpy(sample.child, "compiler|linker");
-  assert(key != jev_key(&sample, 9, 8, 7));
-  sample.child[0] = 0;
-  sample.activity[0] = '1';
-  assert(key != jev_key(&sample, 9, 8, 7));
-  puts("PASS extension-independent command order, child and activity signals change the Jev key");
-
-  const char *hidden[] = {"--token", "private.txt", "--password=value", "--auth=private",
-                          "NAME=private", "-lc", "hidden", "--eval", "private",
-                          "https://test/hidden", "a\tb", "01234", "sk-veryprivate",
-                          "--out=/private/hidden", "/repo/node_modules/@scope/runner/lib/worker.js"};
-  facts = (LaunchFacts){0};
-  for (size_t i = 0; i < COUNT(hidden); i++) launch_word(&facts, hidden[i]);
-  assert(EQ(facts.words, "--out worker.js") && EQ(facts.package, "runner"));
-  puts("PASS credentials, code operands, inline values, URLs and path components are redacted");
-  facts = (LaunchFacts){0};
-  for (unsigned i = 0; i < 65; i++) launch_word(&facts, "--fresh");
-  launch_word(&facts, "--new-automation-protocol");
-  assert(!facts.incomplete && HAS(facts.words, "--new-automation-protocol"));
-  for (unsigned i = 0; i < 500; i++) launch_word(&facts, "--fresh");
-  assert(facts.incomplete && strlen(facts.words) < sizeof(facts.words));
-  puts("PASS flag-only launches scan past the local argument limit and bound the payload");
-  Job j = {.pid = 2, .birth = 3, .image = 4, .ppid = 5, .wasParent = true, .guarded = true};
-  jevApply = true;
-  jevIds[2] = (JevIdentity){.key = 10, .seen = now, .birth = 3, .image = 4, .parent = 5};
-  roles[0] = (JevRole){.key = 10, .kind = 'p', .score = 970, .until = time(NULL) + 60};
-  roleCount = 1;
-  jev_decide(&j);
-  assert(j.roleExcluded && !display_job(&j));
-  roles[0].kind = 'b';
-  jev_decide(&j);
-  assert(j.roleExcluded);
-  jevIds[2].helper = 6;
-  roles[0].key = jevIds[2].key = 11;
-  jev_decide(&j);
-  assert(!j.roleExcluded && display_job(&j) && j.guarded && !j.eligible && !j.rolePromoted);
-  jevApply = false;
-  jevIds[2] = (JevIdentity){0};
-  roleCount = 0;
-  puts("PASS changed helper context can correct accounting without granting scheduling authority");
+static void test_automation(void) {
+  Automation a = {0};
+  automation_option(&a, "--remote-debugging-port=9222");
+  assert(!automated_root(a, false));
+  automation_option(&a, "--headless=new");
+  assert(automated_root(a, false) && !automated_root(a, true));
+  automation_option(&a, "--remote-debugging-pipe");
+  assert(automated_root(a, true));
+  automation_option(&a, "--type=gpu-process");
+  assert(!automated_root(a, true) && !automated_root(a, false));
+  a = (Automation){0};
+  automation_option(&a, "-headless");
+  automation_option(&a, "-juggler-pipe");
+  assert(automated_root(a, true));
+  automation_option(&a, "-contentproc");
+  assert(!automated_root(a, false));
+  a = (Automation){0};
+  automation_option(&a, "--");
+  automation_option(&a, "--headless");
+  automation_option(&a, "--remote-debugging-pipe");
+  assert(!automated_root(a, false));
+  puts("PASS detached automation requires headless and a control pipe, excluding browser helpers");
 }
 int main(void) {
-  test_jev_context();
   hardware();
   assert(tickSeconds > 0);
   uint64_t second = (uint64_t)(1 / tickSeconds);
@@ -985,7 +883,7 @@ int main(void) {
   s.held = true;
   finish(&s);
   assert(pattern(42)->runs == 3);
-  test_roles();
+  test_automation();
   test_coverage();
   test_protection();
   test_exit_after_snapshot();

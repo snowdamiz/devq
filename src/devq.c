@@ -33,7 +33,7 @@
 #define MAXJ 4096
 #define MAXP 4096
 #define OBSERVE 1.5
-enum Scope { IGNORE, INDIRECT, BATCH, REVIEW };
+enum Scope { IGNORE, INDIRECT, BATCH };
 enum Delay {
   READY,
   VM,
@@ -85,9 +85,8 @@ typedef struct {
 } Pattern;
 typedef struct {
   pid_t pid, ppid;
-  uint64_t birth, image, key, instance, roleKey;
-  enum Scope launchScope;
-  bool completeArgs, rolePromoted, rolePending, roleExcluded, attachedIPC;
+  uint64_t birth, image, key, instance;
+  bool attachedIPC;
   uint64_t terminalParent;
   uint32_t terminalDevice;
   bool terminalWrapped, terminalObserve;
@@ -101,7 +100,7 @@ typedef struct {
   uint64_t ticket, fillThrough;
   bool launch, gitLaunch, detachedTest, testRunner, sessionLeader, gitReader, managed;
   int stream;
-  bool eligible, held, active, observing, child, waitingChild, priority, priorityOnly, material;
+  bool eligible, held, active, observing, waitingChild, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted, probe;
 } Job;
 
@@ -158,7 +157,6 @@ static void print_config(FILE *f) {
 #include "learning.h"
 #include "meter.h"
 #include "discovery.h"
-#include "jev.h"
 #include "trees.h"
 #include "queue.h"
 #include "report.h"
