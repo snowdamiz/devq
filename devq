@@ -14,11 +14,13 @@ case "${1:-}" in
     cat <<'HELP'
 devq status                     Show the live scheduler and workers
 devq run -- COMMAND [ARGS...]   Run once with queue notices on stderr
+devq run --expedite -- COMMAND  Run ahead of all other jobs, for urgent repairs
 devq wait browser               Wait for capacity before one browser launch
 devq why [--json] [PID]         Check holds on a local PID and its descendants
 devq history [minutes]          Summarize recent load and waiting
 devq agents [status|install|remove]
 devq preview | reload | on | off
+devq restart                    Restart DevQ and keep paused jobs in the queue
 
 Use a local process ID, never a tool session ID. Run devq why without a PID
 to list holds. Match the worker to your own command before deciding to wait.
@@ -46,6 +48,22 @@ case "${1:-status}" in
      sleep .15
    done
    echo 'DevQ is off. Waiting workers have been released.' ;;
+ restart)
+   # A sudden stop leaves workers paused. The next controller adopts them.
+   # A normal stop, as in devq off, releases everything first.
+   running || { echo "DevQ is off." >&2; exit 1; }
+   owner() { /usr/bin/awk 'NR == 1 { print $2 }' waiting 2>/dev/null || true; }
+   before=$(owner)
+   "$d/devqd" adoptable
+   /bin/launchctl kill SIGKILL "$domain/$id"
+   n=0
+   while [ -z "$(owner)" ] || [ "$(owner)" = "$before" ]; do
+     n=$((n+1))
+     if [ "$n" = 60 ]; then /bin/launchctl kickstart "$domain/$id" || true; fi
+     if [ "$n" -ge 180 ]; then echo "Controller did not return. Check errors.log." >&2; exit 1; fi
+     sleep .1
+   done
+   echo 'DevQ restarted. Paused jobs kept their places.' ;;
  on)
    /bin/launchctl enable "$domain/$id"
    if ! running; then /bin/launchctl bootstrap "$domain" "$plist"; fi
@@ -64,5 +82,5 @@ case "${1:-status}" in
    if ! /usr/bin/cmp -s policy applied; then echo "Check applied and policy in $state. Use canonical numeric values. Safety and nice are startup-only." >&2; exit 1; fi
    echo "DevQ confirmed the policy without a restart." ;;
  preview) exec "$d/devqd" preview ;;
- *) echo 'Usage: devq [status|why [--json] [PID]|wait browser|run -- command ...|agents [status|install|remove]|history [minutes]|on|off|preview|reload]' >&2; exit 2 ;;
+ *) echo 'Usage: devq [status|why [--json] [PID]|wait browser|run [--expedite] -- command ...|agents [status|install|remove]|history [minutes]|on|off|restart|preview|reload]' >&2; exit 2 ;;
 esac

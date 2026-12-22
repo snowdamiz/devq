@@ -150,6 +150,45 @@ static bool heavy_command(int ac, char **av, int depth) {
     return true;
   return script_runtime(name) && heavy_word(base(word));
 }
+/* devqd client STATE run --expedite [--] COMMAND */
+static bool expedited_wrapper(pid_t pid) {
+  static char buf[1048576];
+  int mib[] = {CTL_KERN, KERN_PROCARGS2, pid}, total = 0;
+  size_t len = sizeof(buf);
+  if (sysctl(mib, 3, buf, &len, NULL, 0) || len <= sizeof(int))
+    return false;
+  memcpy(&total, buf, sizeof(total));
+  char *p = buf + sizeof(int), *end = buf + len;
+  while (p < end && *p) p++;
+  while (p < end && !*p) p++;
+  bool match = total > 5;
+  for (int i = 0; match && i < 5; i++) {
+    char *q = p < end ? memchr(p, 0, (size_t)(end - p)) : NULL;
+    match = q && (i != 1 || EQ(p, "client")) && (i != 3 || EQ(p, "run")) &&
+            (i != 4 || EQ(p, "--expedite"));
+#ifdef LAB
+    /* Fixtures under an expedited test run are not expedited themselves. */
+    match = match && (i != 2 || HAS(p, "/devq-sandbox-"));
+#endif
+    if (match) p = q + 1;
+  }
+  memset_s(buf, sizeof(buf), 0, len);
+  return match;
+}
+/* Everything an expedited command starts keeps its place in front. Read live
+   parents, so this survives a controller restart. An agent session started
+   this way does not pass it on to all of its own work. */
+static bool expedited(pid_t pid) {
+  struct proc_bsdinfo b;
+  for (int depth = 0; pid > 1 && depth < 48 && info(pid, &b); depth++) {
+    if (sponsor(b.pbi_comm))
+      return false;
+    if (IS(b.pbi_comm, "devqd", "devqd-lab") && expedited_wrapper(pid))
+      return true;
+    pid = (pid_t)b.pbi_ppid;
+  }
+  return false;
+}
 /* The daemon reads the waiting wrapper's own arguments, never a new message. */
 static void describe_command(Job *j) {
   static char buf[1048576];
@@ -163,11 +202,13 @@ static void describe_command(Job *j) {
   char *p = buf + sizeof(int), *end = buf + len;
   while (p < end && *p) p++;
   while (p < end && !*p) p++;
-  /* devqd client STATE run [--] COMMAND */
+  /* devqd client STATE run [--expedite] [--] COMMAND */
+  int first = 4;
   for (; p < end && seen < total && n < (int)COUNT(av); seen++) {
     char *q = memchr(p, 0, (size_t)(end - p));
     if (!q) break;
-    if (seen >= 4 && !(seen == 4 && EQ(p, "--"))) av[n++] = p;
+    if (seen == 4 && EQ(p, "--expedite")) first = 5;
+    else if (seen > first || (seen == first && !EQ(p, "--"))) av[n++] = p;
     p = q + 1;
   }
   if (n) {
@@ -181,6 +222,9 @@ static void describe_command(Job *j) {
     if (!shell(name)) {
       uint64_t shape[] = {signature(name, n, av), 0x72756e2d7631};
       j->key = shape[0] ? local_key(j->pid, tag(shape, sizeof(shape))) : 0;
+      /* The same command in another checkout only informs a first forecast. */
+      shape[1]++;
+      j->sharedKey = shape[0] ? tag(shape, sizeof(shape)) : 0;
     }
     /* Reuse an explicit hint for the program, as for a discovered worker. */
     char shown[sizeof(j->exe)];

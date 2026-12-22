@@ -231,13 +231,14 @@ static void status(FILE *out, Meter m) {
       continue;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6.0fM  %s", j->pid, label(j),
             j->cpu, j->mem, prediction(j), j->estimateMem, j->exe);
-    fputc('\n', out);
+    fputs(j->expedited ? " [expedited]\n" : "\n", out);
   }
   for (int i = 0; i < nWaiting; i++) {
     Job *j = line[i];
-    fprintf(out, "%5d  waiting         0.00  %5.0f  %-7s %6.0fM  %s  #%d  %.1fs  %s\n",
+    fprintf(out, "%5d  waiting         0.00  %5.0f  %-7s %6.0fM  %s%s  #%d  %.1fs  %s\n",
             j->pid, j->mem, prediction(j),
-            j->estimateMem, j->exe, j->position, now - j->queued, reasons[shown_delay(j)]);
+            j->estimateMem, j->exe, j->expedited ? " [expedited]" : "", j->position, now - j->queued,
+            reasons[shown_delay(j)]);
   }
   other_activity(out, top);
 }

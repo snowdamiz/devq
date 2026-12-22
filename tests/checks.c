@@ -167,7 +167,7 @@ static void test_protection(void) {
     case 2: m.swap = cfg.lowSwap; break;
     case 3: m.lag = cfg.goodLag; break;
     case 4: m.load = cfg.lowLoad; break;
-    case 5: m.power.thermal = FAIR; break;
+    case 5: m.power.thermal = SERIOUS; break;
     case 6: m.power.lidSleep = true; break;
     case 7: m.cache = cfg.cache - 1; break;
     }
@@ -1046,11 +1046,11 @@ static void test_bypass(void) {
   Meter m = {.ram = ramMiB, .cpu = 1, .cache = 14000, .lag = 2.9, .swap = 2, .load = 37,
              .usedSwap = 13900, .budget = 33900, .pressure = 1};
   Job head = {.delay = MEMORY, .held = true, .mem = 849, .peakMem = 849};
-  assert(!bypass_window(&head, m));
+  assert(!bypass_window(&head, m, false));
   now += 3.9;
-  assert(!bypass_window(&head, m));
+  assert(!bypass_window(&head, m, false));
   now += .2;
-  assert(bypass_window(&head, m) && can_bypass(&head, m, 0, 0));
+  assert(bypass_window(&head, m, false) && can_bypass(&head, m, 0, 0));
   assert(!stalled(&head, m));
   Job tiny = {.held = true, .learned = true, .mem = 2, .estimateMem = 3};
   assert(bypass_cost(&tiny) == 3);
@@ -1078,7 +1078,7 @@ static void test_bypass(void) {
     case 7: v.pace = 100; break;
     case 8: v.cache = cfg.cache + ramMiB / 32; break;
     }
-    assert(!(bypass_window(&j, v) && can_bypass(&j, v, 0, 0)));
+    assert(!(bypass_window(&j, v, false) && can_bypass(&j, v, 0, 0)));
   }
   /* Drive the real scheduler with a browser at the front. No live process is
      signaled: each identity below has expired. */
@@ -1251,6 +1251,133 @@ static void test_command_grants(void) {
   puts("PASS one admission covers a command's first heavy worker, survives helpers and expires");
 }
 
+static void test_expedite(void) {
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 9000;
+  Job old = {.ticket = 1}, late = {.ticket = 9, .expedited = true}, last = {.ticket = 10, .expedited = true};
+  Job *order[] = {&old, &last, &late};
+  qsort(order, 3, sizeof(*order), by_ticket);
+  assert(order[0] == &late && order[1] == &last && order[2] == &old);
+  /* Overloaded, with no budget left. */
+  Meter m = {.load = 66, .cpu = 1, .pressure = 2, .ram = ramMiB, .cache = 6000, .level = 1, .cause = LOAD};
+  Job j = {.held = true, .expedited = true, .estimateMem = 500, .mem = 40};
+  assert(can_expedite(&j, m, 0) && expedite_cost(&j) == ramMiB / 64);
+  assert(!can_expedite(&old, m, 0));
+  assert(can_expedite(&j, m, ramMiB / 8 - ramMiB / 64) && !can_expedite(&j, m, ramMiB / 8));
+  for (int i = 0; i < 7; i++) {
+    Meter v = m;
+    Job k = j;
+    switch (i) {
+    case 0: v.pressure = 4; break;
+    case 1: v.power.thermal = SERIOUS; break;
+    case 2: v.power.lidSleep = true; break;
+    case 3: v.cause = COOLING; break;
+    case 4: k.pending = true; break;
+    case 5: k.estimateMem = ramMiB / 4; break;
+    case 6: k.launch = true; break;
+    }
+    assert(!can_expedite(&k, v, 0));
+  }
+  j.launch = j.runLaunch = true;
+  assert(can_expedite(&j, m, 0) && !expedited_wrapper(getpid()));
+  puts("PASS expedited work leads the queue, passes load and budget, and keeps the hard limits");
+}
+
+static void test_blocked_capacity(void) {
+  /* 16:46 on a 48 GiB Mac: a 12 GiB browser, room in the budget, too little free
+     cache at fair heat. Nothing else started for more than two minutes. */
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 20000;
+  lastAdmission = now - 60;
+  parentCredit = 0;
+  Meter m = {.load = 28, .cpu = .5, .pressure = 1, .ram = ramMiB, .wired = 5600, .cache = 12348,
+             .lag = 3, .power.thermal = FAIR, .compressed = 17000, .uncompressed = 35000};
+  setlevel(&m);
+  assert(m.level == 0);
+  account_cold(m, 14800);
+  Job head = {.launch = true, .position = 1, .key = 9, .estimateMem = 12288};
+  double used = 19483 + coldCredit;
+  head.delay = capacity(m, used, 12288, 1, 1, false, &head);
+  assert(head.delay == MEMORY && used - coldCredit + 12288 < m.budget);
+  double missing = cache_short(&head, m, used, 12288);
+  assert(missing > 5000 && missing < 6500);
+  assert(!bypass_window(&head, m, true));
+  now += 5;
+  assert(bypass_window(&head, m, true) && !bypass_window(&head, m, false));
+  m.cache = 12288 + cfg.cache + 1;
+  assert(!cache_short(&head, m, used, 12288) && capacity(m, used, 12288, 1, 1, false, &head) != MEMORY);
+  m.cache = 12348;
+  assert(!cache_short(&head, m, used + 20000, 12288)); // A real budget limit.
+  m.power.thermal = NOMINAL;
+  assert(!cache_short(&head, m, used, 12288));
+  m.power.thermal = FAIR;
+
+  /* A paused search that already grew holds 3.6 GiB of the budget. */
+  Job big = {.held = true, .mem = 3608, .resident = 5, .queued = now - 60};
+  assert(can_reclaim(&big, m, 0) && !can_reclaim(&big, m, 1));
+  for (int i = 0; i < 9; i++) {
+    Meter v = m;
+    Job j = big;
+    switch (i) {
+    case 0: v.pressure = 2; break;
+    case 1: v.power.thermal = SERIOUS; break;
+    case 2: v.power.lidSleep = true; break;
+    case 3: v.level = .1; break;
+    case 4: v.cache = cfg.cache + 3000; break;
+    case 5: j.mem = 700; break;
+    case 6: j.estimateMem = 9000; break;
+    case 7: j.launch = true; break;
+    case 8: v.swap = cfg.lowSwap; break;
+    }
+    assert(!can_reclaim(&j, v, 0));
+  }
+  account_cold(m, 0);
+  puts("PASS a cache limit on the first job lets small work pass, one large paused job finishes at a time");
+}
+static void test_places(void) {
+  struct proc_bsdinfo b;
+  assert(info(getpid(), &b));
+  int cwd = open(".", O_RDONLY);
+  char dir[] = "/tmp/devq-sandbox-places-XXXXXX";
+  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
+  FILE *f = fopen("waiting", "w");
+  double when = mono();
+  fprintf(f, "v1 99 1 %.6f 2\n77 5 %.6f 1 9\n%d %llu %.6f 2 9\nbrowser 2\n", when, when - 50,
+          getpid(), birthof(&b), when - 40);
+  fclose(f);
+  load_places();
+  Job j = {.pid = getpid(), .birth = birthof(&b)}, other = {.pid = getpid(), .birth = 4};
+  restore_place(&j);
+  restore_place(&other);
+  assert(nPlaces == 2 && nextTicket == 2 && j.ticket == 2 && fabs(j.queued - when + 40) < .01);
+  assert(!other.ticket);
+  f = fopen("waiting", "w");
+  fputs("v1 99 1 garbage", f);
+  fclose(f);
+  load_places();
+  assert(!nPlaces && unlink("waiting") == 0 && fchdir(cwd) == 0 && rmdir(dir) == 0);
+  close(cwd);
+
+  /* Later workers of an admitted command share its ticket. */
+  nCommandGrants = nCommands = 0;
+  Job wrapper = {.pid = getpid(), .birth = birthof(&b), .ticket = 3, .estimateMem = 100};
+  grant_command(&wrapper, false, false);
+  assert(command_ticket(getpid()) == 3 && command_ticket(1) == 0);
+  Job first = {.ticket = 3, .birth = 1}, second = {.ticket = 3, .birth = 2}, newer = {.ticket = 4};
+  Job *order[] = {&newer, &second, &first};
+  qsort(order, 3, sizeof(*order), by_ticket);
+  assert(order[0] == &first && order[1] == &second && order[2] == &newer);
+  commands[0].birth++;
+  expire_commands();
+  assert(!nCommands && !command_ticket(getpid()));
+  nCommandGrants = 0;
+  puts("PASS restored queue places, one place per command and expiry");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -1361,6 +1488,9 @@ int main(void) {
   test_commands();
   test_shown_reason();
   test_command_grants();
+  test_expedite();
+  test_blocked_capacity();
+  test_places();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

@@ -134,6 +134,17 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
 
         stop_fixture(first)
         stop_fixture(next_worker)
+        # Fair heat is normal on a busy Mac and must not switch this off.
+        first = start(worker, 'idle')
+        wait(lambda: os.getpriority(os.PRIO_PROCESS, first.pid) == 10)
+        meter(heat=1)
+        wait(lambda: 'Thermal fair' in status())
+        next_worker = start(worker, 'idle')
+        wait(lambda: 'Safety releases 2' in status())
+        assert not stopped(next_worker) and first.poll() is None
+        print('PASS fair heat keeps the review of stale reservations')
+        stop_fixture(first)
+        stop_fixture(next_worker)
         meter(swap=6)
         wait(lambda: 'Swap writes 6.0 MiB/s' in status() and 'Managed 0 ' in status())
         assert 'Admission paced' in status()
@@ -145,6 +156,12 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
         assert 'Admission waiting' in status()
         print('PASS equal swap totals distinguish recovery reads from writes and keep the hard stop')
 
+        # A one-second review also applies at fair heat and would discard the
+        # anchor's forecast before a probe. Use the normal interval from here.
+        daemon.terminate()
+        assert daemon.wait(timeout=4) == 0
+        (state / 'policy').write_bytes(sp.check_output([lab, 'defaults'], cwd=state))
+        daemon = start(lab, 'serve')
         # Learn an actual lightweight CPU worker. A large idle reservation
         # holds the queue above budget throughout the following checks.
         meter()
@@ -175,11 +192,9 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-protection-') as tmp:
 
         stop_fixture(one)
         stop_fixture(two)
-        # The earlier one-second review would discard the anchor's forecast
-        # before the probe window finishes. Use the normal review interval.
+        # Start without live predictions or probes from the earlier steps.
         daemon.terminate()
         assert daemon.wait(timeout=4) == 0
-        (state / 'policy').write_bytes(sp.check_output([lab, 'defaults'], cwd=state))
         meter()
         daemon = start(lab, 'serve')
         wait(lambda: 'Admission open' in status() and 'Patterns 1 ' in status())

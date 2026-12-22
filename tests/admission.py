@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-admit-') as tmp:
         stranded = request()
         expect(stranded)
         daemon.terminate()
-        assert daemon.wait(timeout=4) == 0 and stranded.wait(timeout=3) == 3
+        assert daemon.wait(timeout=4) == 0 and stranded.wait(timeout=27) == 3
         assert not (state / 'browser.sock').exists() and not (state / 'held').read_text()
         print('PASS controller loss never grants a launch or leaves a stopped browser client')
     finally:

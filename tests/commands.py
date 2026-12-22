@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-run-') as tmp:
     state.mkdir(parents=True)
     share.mkdir(parents=True)
     (share / 'devqd').symlink_to(root / 'build/devqd')
-    for name in ('bun', 'compiler'):
+    for name in ('bun', 'compiler', 'heron'):
         shutil.copy2(root / 'build/worker', state / name)
     (state / 'check.sh').write_text(f'"{cli}" run -- ./bun test escape\nexit $?\n')
     (state / 'profiles').write_text('compiler 1200 1\n')
@@ -173,6 +173,31 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-run-') as tmp:
         big.terminate()
         until(lambda: not queue())
         print('PASS load that shrinks the budget is named as the reason')
+        reset()
+
+        meter(1, load=40, cpu=1)
+        ordinary = [run() for _ in range(2)]
+        until(lambda: len(queue()) == 2)
+        time.sleep(1)
+        assert not started()
+        urgent = start(cli, 'run', '--expedite', '--', './bun', 'test', 'escape')
+        until(lambda: len(started()) == 1)
+        parent = int(sp.check_output(['ps', '-o', 'ppid=', '-p', str(started()[0])]))
+        assert parent == urgent.pid
+        until(lambda: 'bun [expedited]' in report())
+        assert os.getpriority(os.PRIO_PROCESS, started()[0]) == os.getpriority(os.PRIO_PROCESS, 0)
+        # Not recognized as heavy, so it starts at once. Its worker must not be parked.
+        direct = start(cli, 'run', '--expedite', './heron', 'memory')
+        until(lambda: 'heron [expedited]' in report())
+        time.sleep(1)
+        assert [w['pid'] for w in queue()] == [p.pid for p in ordinary]
+        direct.terminate()
+        meter(4)
+        held = start(cli, 'run', '--expedite', '--', './bun', 'test', 'escape')
+        until(lambda: len(queue()) == 3)
+        assert queue()[0]['pid'] == held.pid
+        until(lambda: 'bun launch [expedited]' in report())
+        print('PASS an expedited command passes a blocked queue and waits first under critical pressure')
         reset()
 
         meter(4)

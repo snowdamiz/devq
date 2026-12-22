@@ -8,6 +8,7 @@ sh build.sh
 /usr/bin/python3 tests/browser.py
 /usr/bin/python3 tests/admission.py
 /usr/bin/python3 tests/commands.py
+/usr/bin/python3 tests/restart.py
 /usr/bin/python3 tests/coverage.py
 /usr/bin/python3 tests/local.py
 /usr/bin/python3 tests/protection.py

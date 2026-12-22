@@ -72,7 +72,7 @@ static bool release(Job *j) {
   released++;
   return true;
 }
-static bool recover(void) {
+static bool read_journal(void) {
   FILE *f = fopen("held", "r");
   if (!f)
     return errno == ENOENT;
@@ -92,7 +92,10 @@ static bool recover(void) {
   }
   valid = valid && !ferror(f);
   fclose(f);
-  if (!valid)
+  return valid;
+}
+static bool recover(void) {
+  if (!read_journal())
     return false;
   /* Leave unresolved workers on disk, even when another entry succeeded. */
   for (int i = 0; i < nj; i++)
@@ -117,6 +120,66 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
          j->key && proc_pidpath(j->pid, path, sizeof(path)) > 0 &&
          identify(&current, path, false) && !current.terminalObserve && !current.attachedIPC &&
          current.image == j->image && current.key == j->key;
+}
+/* Take over a worker the previous controller paused, without resuming it. */
+static bool adopt_worker(Job *j) {
+  struct proc_bsdinfo b;
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  uint64_t image = j->image;
+  if (!j->instance || !same(j, &b) || proc_pidpath(j->pid, path, sizeof(path)) <= 0 ||
+      strlen(base(path)) >= sizeof(j->exe) || (b.pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)))
+    return false;
+  j->ppid = (pid_t)b.pbi_ppid;
+  if (b.pbi_flags & PROC_FLAG_CONTROLT) {
+    j->terminalParent = agent_terminal(&b, &j->terminalWrapped, &j->terminalObserve);
+    j->terminalDevice = b.e_tdev;
+    if (!j->terminalParent)
+      return false;
+  }
+  strlcpy(j->exe, base(path), sizeof(j->exe));
+  if (!identify(j, path, false) || j->image != image || j->attachedIPC || j->terminalObserve ||
+      (j->ppid <= 1 && !(j->detachedTest && (b.pbi_flags & PROC_FLAG_SLEADER))))
+    return false;
+  predict(j);
+  j->eligible = j->material = true;
+  j->expedited = expedited(j->ppid);
+  j->delay = FIFO;
+  restore_place(j);
+  return true;
+}
+/* A crash or an upgrade must not start the whole backlog at once. Resume only
+   what cannot be managed any more, and keep retrying what cannot be verified. */
+static bool adopt(bool check) {
+  int keep = 0, resumed = 0;
+  load_places();
+  if (!read_journal())
+    return false;
+  for (int i = 0; i < nj; i++) {
+    Job j = jobs[i];
+    enum HoldState state = hold_state(&j);
+    if (state == GONE || state == RUNNING)
+      continue;
+    j.queued = j.started = mono();
+    if (state != STOPPED || !adopt_worker(&j)) {
+      resumed++;
+      if (check || resume_held(&j))
+        continue;
+      j.pending = true;
+    }
+    jobs[keep++] = j;
+  }
+  bool any = nj > 0;
+  nj = keep;
+  if (any || nPlaces)
+    fprintf(stderr, "DevQ %s %d paused workers and %d queue places. Not adopted: %d\n",
+            check ? "can keep" : "kept", keep, nPlaces, resumed);
+  if (check)
+    return true;
+  queued = (unsigned long)keep;
+  /* Give waiting commands a moment to reconnect in their old order. */
+  if (nPlaces)
+    lastAdmission = mono() + 1;
+  return !any || journal();
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
   return !dry && (!j->guarded || (j->granted && j->active)) &&
@@ -159,7 +222,7 @@ static bool park(Job *j) {
   return true;
 }
 static void priority(Job *j) {
-  if (j->priority || j->observing || !j->material || j->held)
+  if (j->priority || j->expedited || j->observing || !j->material || j->held)
     return;
   struct proc_bsdinfo b;
   if (!valid_target(j, &b))
@@ -281,6 +344,7 @@ static bool inspect(Job *j, struct proc_bsdinfo *b, struct kinfo_proc *p, Job *o
     j->guarded |= !j->learnable || j->terminalObserve;
     j->priorityOnly |= j->guarded;
     j->eligible = !j->priorityOnly;
+    j->expedited = expedited(j->ppid);
   }
   double seconds = (r.ri_user_time + r.ri_system_time) * tickSeconds;
   double dt = now - j->last;
@@ -488,7 +552,7 @@ static bool can_wait_as_worker(const Job *j) {
    a hard gate, the head's own forecast, or the cost of anything resident. */
 static bool can_review(const Job *j, Meter m, double resident, double extra) {
   return can_wait_as_worker(j) && j->delay == MEMORY && now - j->queued >= cfg.wait &&
-         m.power.thermal == NOMINAL && !m.power.lidSleep &&
+         m.power.thermal < SERIOUS && !m.power.lidSleep &&
          m.level == 0 && m.pressure == 1 && m.cache >= cfg.cache && m.swap < cfg.lowSwap &&
          m.lag < cfg.goodLag && m.load < cfg.lowLoad && resident + extra <= m.budget;
 }
@@ -745,14 +809,25 @@ static double bypass_cost(const Job *j) {
   double cost = fmax(0, fmax(reserve(j), j->peakMem) - j->resident);
   return j->learned ? cost : fmax(cost, ramMiB / 64);
 }
-static bool bypass_window(Job *head, Meter m) {
+/* A start that relies on compression savings also needs free cache at fair heat
+   or under a warning. Return what is missing when only that holds the head. The
+   budget then looks open, so the rules that protect the head's turn would
+   otherwise stop everything else for as long as the cache takes to grow. */
+static double cache_short(const Job *head, Meter m, double used, double extra) {
+  double restore = wake_cost(head, m), credit = coldCredit - restore;
+  double floor = m.power.thermal == FAIR ? cfg.cache : m.pressure == 2 ? cfg.cache / 2 : 0;
+  if (head->delay != MEMORY || !floor || used + extra <= m.budget || used - credit + extra > m.budget)
+    return 0;
+  return fmax(0, extra + restore + floor - m.cache);
+}
+static bool bypass_window(Job *head, Meter m, bool cacheOnly) {
   if (head->delay != MEMORY || m.level >= 1) {
     head->stuckSince = 0;
     return false;
   }
   if (!head->stuckSince)
     head->stuckSince = now;
-  bool saturated = m.cpu >= .65 || m.load >= cfg.lowLoad;
+  bool saturated = cacheOnly || m.cpu >= .65 || m.load >= cfg.lowLoad;
   double gap = m.power.thermal == FAIR ? 4 : OBSERVE;
   return now - head->stuckSince >= 4 && now - lastAdmission >= fmax(gap, m.pace) &&
          saturated && m.pressure == 1 && m.power.thermal < SERIOUS &&
@@ -763,6 +838,18 @@ static bool can_bypass(const Job *j, Meter m, double running, int lanes) {
   return !j->pending && (j->held || j->gitLaunch || j->runLaunch) && lanes < fmax(1, floor(cores / 4)) &&
          cost <= ramMiB / 32 && running + cost <= ramMiB / 16 &&
          m.cache >= cfg.cache + ramMiB / 32 + cost;
+}
+/* Pausing a worker does not free the memory it already has. That memory stays
+   charged until the worker finishes, so a few large ones can hold the budget
+   that everyone, including them, is waiting for. Let one at a time finish while
+   the Mac has room to bring its pages back. */
+static bool can_reclaim(const Job *j, Meter m, int running) {
+  double back = fmax(0, j->mem - j->resident), gap = m.power.thermal == FAIR ? 4 : OBSERVE;
+  return !running && !j->launch && !j->pending && j->mem >= ramMiB / 64 &&
+         reserve(j) - j->mem <= ramMiB / 64 && m.level == 0 && m.pressure == 1 &&
+         m.power.thermal < SERIOUS && !m.power.lidSleep && m.lag < cfg.goodLag &&
+         m.swap < cfg.lowSwap && m.cache >= cfg.cache + back + ramMiB / 64 &&
+         now - lastAdmission >= fmax(gap, m.pace);
 }
 /* A cold parent waiting on a stopped child cannot finish and return its
    footprint. Allow one dependency to make progress without raising the
@@ -841,17 +928,31 @@ static Job *dependency_candidate(Meter m, double charged, double parents,
   }
   return first;
 }
+/* Urgent work, such as repairing DevQ itself, goes in front of every other job
+   and does not wait for load, pacing or the memory budget. Critical memory
+   pressure, heat and a closed lid still stop it. Only an eighth of RAM can pass
+   this way at once. Beyond that, and for browsers, it waits first in line. */
+static double expedite_cost(const Job *j) {
+  return j->learned ? reserve(j) : fmax(reserve(j), ramMiB / 64);
+}
+static bool can_expedite(const Job *j, Meter m, double running) {
+  return j->expedited && !j->pending && (!j->launch || j->runLaunch || j->gitLaunch) &&
+         m.pressure < 4 && m.power.thermal < SERIOUS && !m.power.lidSleep &&
+         m.cause != HEAT && m.cause != LID && m.cause != COOLING &&
+         running + expedite_cost(j) <= ramMiB / 8;
+}
 static void schedule(Meter m) {
   update_recovery(m);
   bool blocked = false, dirty = false, runningProbe = false;
   bool busy = false;
   Job *dependency = NULL;
   double coldParents = 0;
-  double runningFills = 0, room = 0;
+  double runningFills = 0, room = 0, urgent = 0;
   bool bypass = false;
-  int lanes = 0;
+  int lanes = 0, reclaims = 0;
   uint64_t through = 0;
   expire_command_grants();
+  expire_commands();
   double used = browserMem + browserReserve + command_reserve(), resident = used, cpu = browserCPU;
   double cold = browserCold, parents = 0;
   int n = nBrowsers + nCommandGrants;
@@ -859,6 +960,8 @@ static void schedule(Meter m) {
     CommandGrant *g = commandGrants + i;
     cpu += g->cpu;
     runningProbe |= g->probe;
+    if (g->expedited)
+      urgent += g->mem;
     if (g->backfilled) {
       runningFills += g->mem;
       lanes++;
@@ -898,12 +1001,15 @@ static void schedule(Meter m) {
     }
     if (j->active) {
       double charge = reserve(j);
+      reclaims += j->reclaim;
       used += charge;
       if (j->backfilled) {
         runningFills += charge;
         lanes += !sleepingParent;
       }
-      if (j->adjusted || j->backfilled || j->probe)
+      if (j->expedited)
+        urgent += expedite_cost(j);
+      if (j->adjusted || j->backfilled || j->probe || j->expedited)
         resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
       cpu += j->cpu;
       n++;
@@ -922,8 +1028,9 @@ static void schedule(Meter m) {
       if (j->predictionRevision != learnedRuns)
         predict(j);
       if (!j->learned && !j->seeded) {
-        j->estimateMem = ramMiB / 64;
-        j->estimateCPU = 1;
+        const Pattern *other = pattern(j->sharedKey);
+        j->estimateMem = fmax(ramMiB / 64, other ? other->mem : 0);
+        j->estimateCPU = fmax(1, other ? other->cpu : 0);
       }
       /* Leave a small Mac able to start a command that once grew too large. */
       j->estimateMem = fmin(j->estimateMem, ramMiB / 4);
@@ -950,7 +1057,9 @@ static void schedule(Meter m) {
           launches[nextLaunch].ticket = ++nextTicket;
         nextLaunch++;
       }
-      j->ticket = ++nextTicket;
+      j->ticket = command_ticket(j->ppid);
+      if (!j->ticket)
+        j->ticket = ++nextTicket;
     }
     line[candidates++] = j;
   }
@@ -1019,14 +1128,27 @@ static void schedule(Meter m) {
     }
     if (!blocked && j->delay != READY) {
       double spare = m.budget - (used - coldCredit);
-      bypass = bypass_window(j, m) &&
-               (runningFills <= 0 || spare + runningFills < extra + wake_cost(j, m));
+      double missing = cache_short(j, m, used, extra);
+      bypass = bypass_window(j, m, missing > 0) &&
+               (runningFills <= 0 ||
+                (missing > 0 ? runningFills < missing
+                             : spare + runningFills < extra + wake_cost(j, m)));
     }
     if (bypass && (j->delay == MEMORY || j->delay == FIFO) &&
         can_bypass(j, m, runningFills, lanes)) {
       fill = true;
       j->delay = READY;
     }
+    bool reclaim = (j->delay == MEMORY || j->delay == FIFO) && can_reclaim(j, m, reclaims);
+    if (reclaim) {
+      j->reclaim = true;
+      reclaims++;
+      j->delay = READY;
+    }
+    if (j->delay != READY && can_expedite(j, m, urgent))
+      j->delay = READY;
+    if (j->delay == READY && j->expedited)
+      urgent += expedite_cost(j);
     bool small = small_waiter(j);
     if (j->delay == READY) {
       dependency = NULL;
@@ -1088,9 +1210,9 @@ static void schedule(Meter m) {
       adjustedHints++;
     }
     room = 0;
-    if (probe || adjusted || safety || fill || reserve(j) > ramMiB / 16)
+    if (probe || adjusted || safety || fill || reclaim || reserve(j) > ramMiB / 16)
       spareSince = 0;
-    if (probe || adjusted || safety || fill || !small)
+    if (probe || adjusted || safety || fill || reclaim || !small)
       warningSince = 0;
     if (!small)
       observeUntil = now + OBSERVE;
