@@ -5,9 +5,9 @@ static const char *label(Job *j) {
     return "observing";
   if (!j->material)
     return "light";
-  if (j->guarded)
+  if (j->guarded && !j->granted)
     return "accounted";
-  if (j->priorityOnly)
+  if (j->priorityOnly && !j->granted)
     return "priority";
   return "running";
 }
@@ -156,14 +156,14 @@ static void status(FILE *out, Meter m) {
       watch++;
     else if (!j->material)
       light++;
-    else if (j->guarded)
+    else if (j->guarded && !j->granted)
       guard++;
-    else if (j->priorityOnly)
+    else if (j->priorityOnly && !j->granted)
       bg++;
     else
       active++;
   }
-  double charged = browserMem + browserReserve;
+  double charged = browserMem + browserReserve + command_reserve();
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     charged += j->active && j->material ? reserve(j) : j->mem;
@@ -237,7 +237,7 @@ static void status(FILE *out, Meter m) {
     Job *j = line[i];
     fprintf(out, "%5d  waiting         0.00  %5.0f  %-7s %6.0fM  %s  #%d  %.1fs  %s\n",
             j->pid, j->mem, prediction(j),
-            j->estimateMem, j->exe, j->position, now - j->queued, reasons[j->delay]);
+            j->estimateMem, j->exe, j->position, now - j->queued, reasons[shown_delay(j)]);
   }
   other_activity(out, top);
 }
@@ -268,13 +268,13 @@ static void record_metrics(Meter m) {
   if (!ready || access("no-history", F_OK) == 0)
     return;
   int active = 0, waiting = nWaiting;
-  double oldest = waiting ? now - line[0]->queued : 0, used = browserMem + browserReserve;
+  double oldest = waiting ? now - line[0]->queued : 0, used = browserMem + browserReserve + command_reserve();
   double head = waiting ? reserve(line[0]) - line[0]->mem + wake_cost(line[0], m) : 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     if (j->held)
       used += j->mem;
-    else if (j->material && !j->priorityOnly) {
+    else if (j->material && (!j->priorityOnly || j->granted)) {
       active++;
       used += reserve(j);
     } else

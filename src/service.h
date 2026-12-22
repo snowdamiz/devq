@@ -77,6 +77,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "DevQ Git admission unavailable. Check git.sock.\n");
   if (!dry && (listener = launch_socket(&endpoint)) < 0)
     fprintf(stderr, "DevQ browser admission unavailable. Check browser.sock.\n");
+  if (!dry && (runListener = launch_socket(&runEndpoint)) < 0)
+    fprintf(stderr, "DevQ command admission unavailable. Check run.sock.\n");
+  /* Each waiting launch holds a connection. launchd allows only 256 files. */
+  struct rlimit files;
+  if (!dry && !getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < MAXL + 256) {
+    files.rlim_cur = fmin(files.rlim_max, MAXL + 256);
+    setrlimit(RLIMIT_NOFILE, &files);
+  }
   signal(SIGINT, onexit);
   signal(SIGTERM, onexit);
   signal(SIGHUP, onexit);
@@ -153,6 +161,10 @@ int main(int argc, char **argv) {
     if (gitListener >= 0) {
       close(gitListener);
       unlink(gitEndpoint.sun_path);
+    }
+    if (runListener >= 0) {
+      close(runListener);
+      unlink(runEndpoint.sun_path);
     }
     if (listener >= 0) {
       close(listener);
