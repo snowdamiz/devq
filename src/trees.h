@@ -5,10 +5,103 @@ typedef struct {
   unsigned members;
   double mem, cpu;
   char name[96];
+  uint64_t birth, key;
+  double started, peakMem, peakCPU, expect;
 } BrowserTree;
-static BrowserTree browsers[MAXJ];
+static BrowserTree browsers[MAXJ], priorBrowsers[MAXJ];
 static int nBrowsers;
 static double browserMem, browserCPU, browserCold;
+/* Memory promised to browsers that are still starting or growing. */
+static double browserReserve;
+
+/* A browser takes a minute or more to reach its full size on a busy Mac.
+   Hold its forecast through that ramp, then let actual use take over. */
+#define BROWSER_RAMP 120.
+#define BROWSER_START 30.
+static double browser_charge(const BrowserTree *t) {
+  double age = now - t->started;
+  return fmax(t->mem, age < BROWSER_RAMP ? t->expect
+                                         : t->expect * exp(-(age - BROWSER_RAMP) / 60));
+}
+/* Use this launcher's own history, including a run in progress. For an
+   unfamiliar one weight current browsers by size, so idle or newly started
+   helpers cannot hide a large one. A quarter of RAM bounds the forecast so
+   a small Mac can still admit a browser that once grew beyond its budget. */
+static double browser_forecast(uint64_t key) {
+  const Pattern *r = pattern(key);
+  double mem = r ? r->mem : 0, total = 0, weighted = 0;
+  for (int i = 0; i < nBrowsers; i++) {
+    double charge = browser_charge(browsers + i);
+    if (key && browsers[i].key == key)
+      mem = fmax(mem, browsers[i].peakMem);
+    total += charge;
+    weighted += charge * charge;
+  }
+  if (mem <= 0)
+    mem = fmax(ramMiB / 64, total > 0 ? weighted / total : 0);
+  return fmin(mem, ramMiB / 4);
+}
+/* An admitted launcher has not created its browser yet. Keep the promise
+   until the browser appears, the launcher exits, or the start times out. */
+typedef struct {
+  pid_t parent;
+  uint64_t birth, key;
+  double at, mem;
+} Grant;
+static Grant grants[256];
+static int nGrants;
+static void grant_browser(const Job *j) {
+  struct proc_bsdinfo b;
+  if (nGrants < (int)COUNT(grants) && info(j->ppid, &b))
+    grants[nGrants++] = (Grant){j->ppid, birthof(&b), j->key, now, j->estimateMem};
+}
+static void expire_grants(void) {
+  int keep = 0;
+  for (int i = 0; i < nGrants; i++) {
+    struct proc_bsdinfo b;
+    if (now - grants[i].at < BROWSER_START && info(grants[i].parent, &b) &&
+        birthof(&b) == grants[i].birth)
+      grants[keep++] = grants[i];
+  }
+  nGrants = keep;
+}
+/* Carry a live tree across scans. A new one takes over its launcher's
+   oldest grant, or that launcher's history when it never asked. */
+static void track_browser(BrowserTree *t, int prior) {
+  for (int i = 0; i < prior; i++) {
+    const BrowserTree *old = priorBrowsers + i;
+    if (old->pid != t->pid || old->birth != t->birth)
+      continue;
+    t->key = old->key;
+    t->started = old->started;
+    t->peakMem = old->peakMem;
+    t->peakCPU = old->peakCPU;
+    t->expect = old->expect;
+    return;
+  }
+  double age = (double)clock_gettime_nsec_np(CLOCK_REALTIME) / 1e9 - t->birth / 1e6;
+  t->started = now - fmax(0, age);
+  for (int i = 0; i < nGrants; i++) {
+    if (grants[i].parent != t->parent || t->started < grants[i].at - 1)
+      continue;
+    t->key = grants[i].key;
+    t->expect = grants[i].mem;
+    memmove(grants + i, grants + i + 1, (size_t)(--nGrants - i) * sizeof(*grants));
+    return;
+  }
+  t->key = launcher_key(t->parent);
+  if (pattern(t->key))
+    t->expect = browser_forecast(t->key);
+}
+/* A browser that failed at startup says nothing about a normal run. */
+static void finish_browser(const BrowserTree *t) {
+  double elapsed = now - t->started;
+  if (dry || !t->key || t->peakMem <= 0)
+    return;
+  const Pattern *r = pattern(t->key);
+  if (elapsed >= BROWSER_START || t->peakMem > (r ? r->mem : ramMiB / 64))
+    learn(t->key, t->peakMem, t->peakCPU, fmin(86400, fmax(1, elapsed)));
+}
 static unsigned short treeOf[COUNT(pidmap)];
 
 typedef struct {
@@ -59,7 +152,11 @@ static bool measure_process(pid_t pid, struct rusage_info_v2 r, double *cpu, dou
 /* Count a verified automation tree once, even after its launcher exits.
    This path never changes priority and never sends process signals. */
 static void collect_browsers(void) {
+  int prior = nBrowsers;
+  memcpy(priorBrowsers, browsers, (size_t)prior * sizeof(*browsers));
+  expire_grants();
   nBrowsers = 0;
+  browserReserve = 0;
   browserMem = browserCPU = browserCold = 0;
   memset(treeOf, 0, sizeof(treeOf));
   for (unsigned i = 0; i < count && nBrowsers < MAXJ; i++) {
@@ -97,8 +194,19 @@ static void collect_browsers(void) {
     BrowserTree *tree = &browsers[nBrowsers++];
     *tree = (BrowserTree){.pid = pid, .parent = parent};
     strlcpy(tree->name, base(path), sizeof(tree->name));
+    tree->birth = p->kp_proc.p_starttime.tv_sec * 1000000ULL + p->kp_proc.p_starttime.tv_usec;
+    track_browser(tree, prior);
     treeOf[pid] = (unsigned short)nBrowsers;
   }
+  for (int i = 0; i < prior; i++) {
+    bool live = false;
+    for (int k = 0; k < nBrowsers && !live; k++)
+      live = browsers[k].pid == priorBrowsers[i].pid && browsers[k].birth == priorBrowsers[i].birth;
+    if (!live)
+      finish_browser(priorBrowsers + i);
+  }
+  for (int i = 0; i < nGrants; i++)
+    browserReserve += grants[i].mem;
   if (!nBrowsers)
     return;
   /* Resolve against this scan only. A nested browser owns its own subtree.
@@ -132,5 +240,11 @@ static void collect_browsers(void) {
     tree->mem += mem;
     browserCPU += cpu;
     browserMem += mem;
+  }
+  for (int i = 0; i < nBrowsers; i++) {
+    BrowserTree *t = browsers + i;
+    t->peakMem = fmax(t->peakMem, t->mem);
+    t->peakCPU = fmax(t->peakCPU, t->cpu);
+    browserReserve += browser_charge(t) - t->mem;
   }
 }

@@ -356,6 +356,45 @@ static bool identify(Job *j, const char *path, bool browser) {
   memset_s(buf, sizeof(buf), 0, len);
   return ok;
 }
+/* Browser size follows the script that opens it, across checkouts and with
+   any arguments. Hash only the runtime and script name. Inline shell
+   commands have no stable name and stay unidentified. */
+static uint64_t launcher_shape(const char *exe, int ac, char **av) {
+  for (int i = 1; i < ac; i++) {
+    if (IS(av[i], "-c", "-lc", "-e", "--eval", "-p", "--print"))
+      return 0;
+    if (av[i][0] == '-')
+      continue;
+    char shape[512];
+    int len = snprintf(shape, sizeof(shape), "browser-v1|%s|%s", exe, base(av[i]));
+    uint64_t key = len > 0 && len < (int)sizeof(shape) ? tag(shape, (size_t)len) : 0;
+    memset_s(shape, sizeof(shape), 0, sizeof(shape));
+    return key;
+  }
+  return 0;
+}
+static uint64_t launcher_key(pid_t pid) {
+  static char buf[1048576];
+  char path[PROC_PIDPATHINFO_MAXSIZE], *av[16];
+  int mib[] = {CTL_KERN, KERN_PROCARGS2, pid}, n = 0, ac = 0;
+  size_t len = sizeof(buf);
+  if (pid <= 1 || proc_pidpath(pid, path, sizeof(path)) <= 0 ||
+      sysctl(mib, 3, buf, &len, NULL, 0) || len <= sizeof(int))
+    return 0;
+  memcpy(&n, buf, sizeof(n));
+  char *p = buf + sizeof(int), *end = buf + len;
+  while (p < end && *p) p++;
+  while (p < end && !*p) p++;
+  while (p < end && ac < n && ac < (int)COUNT(av)) {
+    char *q = memchr(p, 0, (size_t)(end - p));
+    if (!q) break;
+    av[ac++] = p;
+    p = q + 1;
+  }
+  uint64_t key = launcher_shape(base(path), ac, av);
+  memset_s(buf, sizeof(buf), 0, len);
+  return key;
+}
 static bool connected(pid_t pid) {
   struct proc_fdinfo fd[256];
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd, sizeof(fd));

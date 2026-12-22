@@ -190,17 +190,10 @@ static void predict(Job *j) {
       return;
     }
 }
-static void finish(Job *j) {
-  if (dry || !j->learnable || j->held || !j->key || !j->last ||
-      j->last - j->started - j->paused < OBSERVE || !j->active)
-    return;
-  double elapsed = j->last - j->started - j->paused;
-  if (elapsed > 3600 || j->wasParent || j->guarded)
-    return;
-  Pattern *r = pattern(j->key);
+/* React to new peaks immediately, age past outliers over lighter runs. */
+static void learn(uint64_t key, double mem, double cpu, double elapsed) {
+  Pattern *r = pattern(key);
   if (!r) {
-    if (!expensive(j->peakMem, j->peakCPU))
-      return;
     if (nPatterns < MAXP)
       r = &patterns[nPatterns++];
     else {
@@ -209,14 +202,24 @@ static void finish(Job *j) {
         if (patterns[i].last < r->last)
           r = &patterns[i];
     }
-    *r = (Pattern){.key = j->key};
+    *r = (Pattern){.key = key};
   }
-  /* React to new peaks immediately, age past outliers over lighter runs. */
-  r->mem = fmax(j->peakMem, .8 * r->mem + .2 * j->peakMem);
-  r->cpu = fmax(j->peakCPU, .8 * r->cpu + .2 * j->peakCPU);
+  r->mem = fmax(mem, .8 * r->mem + .2 * mem);
+  r->cpu = fmax(cpu, .8 * r->cpu + .2 * cpu);
   r->seconds = r->runs ? .7 * r->seconds + .3 * elapsed : elapsed;
   r->runs++;
   r->last = time(NULL);
   learnedRuns++;
   changed = true;
+}
+static void finish(Job *j) {
+  if (dry || !j->learnable || j->held || !j->key || !j->last ||
+      j->last - j->started - j->paused < OBSERVE || !j->active)
+    return;
+  double elapsed = j->last - j->started - j->paused;
+  if (elapsed > 3600 || j->wasParent || j->guarded)
+    return;
+  if (!pattern(j->key) && !expensive(j->peakMem, j->peakCPU))
+    return;
+  learn(j->key, j->peakMem, j->peakCPU, elapsed);
 }

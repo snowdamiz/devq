@@ -119,6 +119,39 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-browser-') as tmp:
         assert outside.pid not in tree_rows()
         unchanged(outside.pid, external)
         print('PASS busy personal browser appears under Other and stays out of admission')
+        for p in reversed(jobs[:]):
+            if p is not controller:
+                stop_fixture(p)
+        # One launcher script, run twice. Its second request must reserve what
+        # the first browser actually used, before the new one has grown.
+        capture = state / 'capture.sh'
+        capture.write_text('"$1" client "$2" wait browser || exit 3\n"$3" render --headless\nexit 0\n')
+        def film():
+            return launch('/bin/sh', capture, client, state, engine)
+        def pressure(level):
+            (state / 'new').write_text(f'2 0 1 {level} 0.5')
+            (state / 'new').replace(state / 'meter')
+            wait(lambda: f'VM pressure {level}' in report())
+        def forecast():
+            row = [l.split() for l in report().splitlines() if 'Browser launch' in l]
+            return int(row[0][5].rstrip('M')) if row else 0
+        wait(lambda: not tree_rows())
+        pressure(4)
+        opened = film()
+        wait(forecast)
+        assert forecast() == 32, forecast()
+        pressure(1)
+        wait(lambda: len(tree_rows()) == 1 and int(list(tree_rows().values())[0][3]) >= 45)
+        stop_fixture(opened)
+        wait(lambda: not tree_rows())
+        pressure(4)
+        film()
+        wait(forecast)
+        assert 45 <= forecast() < 65, forecast()
+        pressure(1)
+        wait(lambda: len(tree_rows()) == 1)
+        assert 45 <= int(list(tree_rows().values())[0][5].rstrip('M')) < 65
+        print('PASS a repeated launcher reserves the size its last browser reached')
     finally:
         for p in reversed(jobs):
             stop_fixture(p)

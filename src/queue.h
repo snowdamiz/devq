@@ -721,6 +721,35 @@ static double fill_room(Job *head, double spare, double running, double need) {
   }
   return fmin(ramMiB / 32, fmin(spare / 2, head->fillLimit - running));
 }
+/* A large or already over-budget head must not hold up work that costs
+   almost nothing. Other recovery paths need spare CPU, which a busy Mac may
+   not have for hours. Only when they cannot act, run a few small waiters
+   beside the head at the normal pace while real memory is free. Any memory
+   warning stops this. Their combined cost stays bounded, and no more start
+   once letting them finish would make room for the head. */
+static double bypass_cost(const Job *j) {
+  double cost = fmax(0, fmax(reserve(j), j->peakMem) - j->resident);
+  return j->learned ? cost : fmax(cost, ramMiB / 64);
+}
+static bool bypass_window(Job *head, Meter m) {
+  if (head->delay != MEMORY || m.level >= 1) {
+    head->stuckSince = 0;
+    return false;
+  }
+  if (!head->stuckSince)
+    head->stuckSince = now;
+  bool saturated = m.cpu >= .65 || m.load >= cfg.lowLoad;
+  double gap = m.power.thermal == FAIR ? 4 : OBSERVE;
+  return now - head->stuckSince >= 4 && now - lastAdmission >= fmax(gap, m.pace) &&
+         saturated && m.pressure == 1 && m.power.thermal < SERIOUS &&
+         !m.power.lidSleep && m.lag < cfg.goodLag && m.swap < cfg.lowSwap;
+}
+static bool can_bypass(const Job *j, Meter m, double running, int lanes) {
+  double cost = bypass_cost(j);
+  return !j->pending && (j->held || j->gitLaunch) && lanes < fmax(1, floor(cores / 4)) &&
+         cost <= ramMiB / 32 && running + cost <= ramMiB / 16 &&
+         m.cache >= cfg.cache + ramMiB / 32 + cost;
+}
 /* A cold parent waiting on a stopped child cannot finish and return its
    footprint. Allow one dependency to make progress without raising the
    budget for unrelated work. Never spend compression savings twice. */
@@ -805,8 +834,10 @@ static void schedule(Meter m) {
   Job *dependency = NULL;
   double coldParents = 0;
   double runningFills = 0, room = 0;
+  bool bypass = false;
+  int lanes = 0;
   uint64_t through = 0;
-  double used = browserMem, resident = browserMem, cpu = browserCPU;
+  double used = browserMem + browserReserve, resident = used, cpu = browserCPU;
   double cold = browserCold, parents = 0;
   int n = nBrowsers;
   for (int i = 0; i < nj; i++) {
@@ -843,8 +874,10 @@ static void schedule(Meter m) {
     if (j->active) {
       double charge = reserve(j);
       used += charge;
-      if (j->backfilled)
+      if (j->backfilled) {
         runningFills += charge;
+        lanes += !sleepingParent;
+      }
       if (j->adjusted || j->backfilled || j->probe)
         resident += charge - j->mem; /* Keep its reservation even for an aged waiter. */
       cpu += j->cpu;
@@ -861,7 +894,7 @@ static void schedule(Meter m) {
   for (int i = 0; i < nLaunches; i++) {
     Job *j = launches + i;
     bool browser = !j->gitLaunch && nBrowsers;
-    j->estimateMem = browser ? browserMem / nBrowsers : ramMiB / 64;
+    j->estimateMem = j->gitLaunch ? ramMiB / 64 : browser_forecast(j->key);
     j->estimateCPU = browser ? browserCPU / nBrowsers : .5;
     line[candidates++] = j;
   }
@@ -947,13 +980,28 @@ static void schedule(Meter m) {
       probe = true;
       j->delay = READY;
     }
+    if (!blocked && j->delay != READY) {
+      double spare = m.budget - (used - coldCredit);
+      bypass = bypass_window(j, m) &&
+               (runningFills <= 0 || spare + runningFills < extra + wake_cost(j, m));
+    }
+    if (bypass && (j->delay == MEMORY || j->delay == FIFO) &&
+        can_bypass(j, m, runningFills, lanes)) {
+      fill = true;
+      j->delay = READY;
+    }
     bool small = small_waiter(j);
-    if (j->delay == READY) dependency = NULL;
+    if (j->delay == READY) {
+      dependency = NULL;
+      bypass = false;
+    }
     if (j->launch) {
       if (!notify_launch(j))
         continue;
       if (j->delay == READY) {
         lastLaunch = now;
+        if (!j->gitLaunch)
+          grant_browser(j);
         if (j->position)
           released++;
       } else if (!j->position)

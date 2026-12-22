@@ -76,7 +76,8 @@ static void accept_launches(void) {
       close(fd);
       continue;
     }
-    Job request = {.pid = pid, .birth = birthof(&b), .launch = true,
+    Job request = {.pid = pid, .ppid = b.pbi_ppid, .birth = birthof(&b), .launch = true,
+                   .key = git ? 0 : launcher_key(b.pbi_ppid),
                    .stream = fd, .queued = now, .gitLaunch = git};
     strlcpy(request.exe, git ? "Git launch" : "Browser launch", sizeof(request.exe));
     int pos = nLaunches++;
