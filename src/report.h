@@ -163,7 +163,7 @@ static void status(FILE *out, Meter m) {
     else
       active++;
   }
-  double charged = browserMem;
+  double charged = browserMem + browserReserve;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     charged += j->active && j->material ? reserve(j) : j->mem;
@@ -216,7 +216,7 @@ static void status(FILE *out, Meter m) {
   for (int i = 0; i < nBrowsers; i++) {
     BrowserTree *b = browsers + i;
     fprintf(out, "%5d  %-10s  %8.2f  %5.0f  %-7s %6dM  %s  [%u %s, parent %d]\n",
-            b->pid, "accounted", b->cpu, b->mem, "tree", 0, b->name, b->members,
+            b->pid, "accounted", b->cpu, b->mem, "tree", (int)browser_charge(b), b->name, b->members,
             b->members == 1 ? "process" : "processes", b->parent);
   }
   for (int i = 0; i < nj; i++) {
@@ -268,7 +268,7 @@ static void record_metrics(Meter m) {
   if (!ready || access("no-history", F_OK) == 0)
     return;
   int active = 0, waiting = nWaiting;
-  double oldest = waiting ? now - line[0]->queued : 0, used = browserMem;
+  double oldest = waiting ? now - line[0]->queued : 0, used = browserMem + browserReserve;
   double head = waiting ? reserve(line[0]) - line[0]->mem + wake_cost(line[0], m) : 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;

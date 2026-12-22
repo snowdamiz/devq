@@ -961,6 +961,179 @@ static void test_dependency_progress(void) {
   puts("PASS stalled queue drains a single parent chain, keeps the original head and serializes starts");
 }
 
+static void test_browser_forecast(void) {
+  /* Replay of the busy Mac: one idle 79 MiB helper, one mature 10 GiB
+     browser and two that had just started. Their plain mean was 2.7 GiB. */
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 5000;
+  nPatterns = 0;
+  double sizes[] = {337, 293, 10077, 79};
+  nBrowsers = 4;
+  for (int i = 0; i < 4; i++)
+    browsers[i] = (BrowserTree){.pid = 100 + i, .birth = i + 1, .key = i == 2 ? 7 : 0,
+                                .mem = sizes[i], .peakMem = sizes[i], .started = now - 10};
+  assert(browser_forecast(0) > 9000 && browser_forecast(99) > 9000);
+  assert(browser_forecast(7) == 10077);
+  browsers[2].peakMem = 40000;
+  assert(browser_forecast(7) == ramMiB / 4);
+  nBrowsers = 0;
+  assert(browser_forecast(0) == ramMiB / 64);
+  BrowserTree t = {.key = 7, .mem = 300, .peakMem = 9800, .expect = 9000, .started = now - 60};
+  assert(browser_charge(&t) == 9000);
+  t.mem = 9800;
+  assert(browser_charge(&t) == 9800);
+  t.mem = 300;
+  t.started = now - BROWSER_RAMP - 60;
+  assert(browser_charge(&t) > 3000 && browser_charge(&t) < 3500);
+  finish_browser(&t);
+  assert(pattern(7)->mem == 9800 && browser_forecast(7) == 9800);
+  BrowserTree failed = {.key = 7, .peakMem = 40, .started = now - 3};
+  finish_browser(&failed);
+  assert(pattern(7)->mem == 9800 && pattern(7)->runs == 1);
+  failed.key = 0;
+  finish_browser(&failed);
+  assert(nPatterns == 1);
+  char *a[] = {"node", "--max-old-space-size=6000", "/x/one/film.mjs", "report1.json"};
+  char *b[] = {"node", "/y/two/film.mjs", "report2.json"};
+  char *c[] = {"node", "/y/two/cook.mjs"};
+  char *inlined[] = {"zsh", "-c", "private command"};
+  assert(launcher_shape("node", 4, a) && launcher_shape("node", 4, a) == launcher_shape("node", 3, b));
+  assert(launcher_shape("node", 2, c) != launcher_shape("node", 3, b));
+  assert(!launcher_shape("zsh", 3, inlined) && !launcher_shape("node", 1, a));
+  puts("PASS browser forecasts follow launcher history and ignore small idle or starting trees");
+
+  /* A grant is charged until its browser appears, then moves to that tree. */
+  struct proc_bsdinfo self;
+  assert(info(getpid(), &self));
+  Job request = {.launch = true, .ppid = getpid(), .key = 7, .estimateMem = 9800};
+  grant_browser(&request);
+  expire_grants();
+  assert(nGrants == 1 && grants[0].mem == 9800);
+  uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME) / 1000;
+  BrowserTree stranger = {.pid = 200, .parent = 1, .birth = wall};
+  track_browser(&stranger, 0);
+  assert(nGrants == 1 && !stranger.expect);
+  BrowserTree opened = {.pid = 201, .parent = getpid(), .birth = wall, .mem = 120};
+  track_browser(&opened, 0);
+  assert(!nGrants && opened.key == 7 && opened.expect == 9800 && browser_charge(&opened) == 9800);
+  priorBrowsers[0] = opened;
+  BrowserTree next = {.pid = 201, .parent = 1, .birth = wall, .mem = 4000};
+  now += 5;
+  track_browser(&next, 1);
+  assert(next.key == 7 && next.expect == 9800 && next.started == opened.started);
+  grant_browser(&request);
+  now += BROWSER_START;
+  expire_grants();
+  assert(!nGrants);
+  grant_browser(&request);
+  grants[0].birth++;
+  expire_grants();
+  assert(!nGrants);
+  nPatterns = 0;
+  puts("PASS browser reservations survive startup, reparenting and growth, then expire safely");
+}
+
+static void test_bypass(void) {
+  /* Replay five minutes with three releases: saturated CPU, 14 GB of free
+     cache and a charge 3 GB above budget held every small job in place. */
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 9000;
+  lastAdmission = now - 60;
+  Meter m = {.ram = ramMiB, .cpu = 1, .cache = 14000, .lag = 2.9, .swap = 2, .load = 37,
+             .usedSwap = 13900, .budget = 33900, .pressure = 1};
+  Job head = {.delay = MEMORY, .held = true, .mem = 849, .peakMem = 849};
+  assert(!bypass_window(&head, m));
+  now += 3.9;
+  assert(!bypass_window(&head, m));
+  now += .2;
+  assert(bypass_window(&head, m) && can_bypass(&head, m, 0, 0));
+  assert(!stalled(&head, m));
+  Job tiny = {.held = true, .learned = true, .mem = 2, .estimateMem = 3};
+  assert(bypass_cost(&tiny) == 3);
+  tiny.learned = false;
+  assert(bypass_cost(&tiny) == ramMiB / 64);
+  assert(can_bypass(&tiny, m, 0, 2) && !can_bypass(&tiny, m, 0, 3));
+  assert(!can_bypass(&tiny, m, ramMiB / 16, 1));
+  Job big = {.held = true, .learned = true, .mem = 9, .estimateMem = 2486};
+  assert(!can_bypass(&big, m, 0, 0));
+  Job browser = {.launch = true, .estimateMem = 400}, git = {.launch = true, .gitLaunch = true};
+  assert(!can_bypass(&browser, m, 0, 0) && can_bypass(&git, m, 0, 0));
+  for (int i = 0; i < 11; i++) {
+    Meter v = m;
+    Job j = head;
+    switch (i) {
+    case 9: v.pressure = 2; break;
+    case 10: v.cpu = .6; break;
+    case 0: v.pressure = 4; break;
+    case 1: v.power.thermal = SERIOUS; break;
+    case 2: v.power.lidSleep = true; break;
+    case 3: v.lag = cfg.goodLag; break;
+    case 4: v.swap = cfg.lowSwap; break;
+    case 5: v.level = 1; break;
+    case 6: j.delay = PACE; break;
+    case 7: v.pace = 100; break;
+    case 8: v.cache = cfg.cache + ramMiB / 32; break;
+    }
+    assert(!(bypass_window(&j, v) && can_bypass(&j, v, 0, 0)));
+  }
+  /* Drive the real scheduler with a browser at the front. No live process is
+     signaled: each identity below has expired. */
+  int cwd = open(".", O_RDONLY), fd[2];
+  char dir[] = "/tmp/devq-sandbox-bypass-XXXXXX";
+  assert(cwd >= 0 && mkdtemp(dir) && chdir(dir) == 0);
+  struct proc_bsdinfo b;
+  assert(info(getpid(), &b) && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+  assert(!fcntl(fd[0], F_SETFL, O_NONBLOCK) && !fcntl(fd[1], F_SETFL, O_NONBLOCK));
+  nBrowsers = 0;
+  nPatterns = 0;
+  browserMem = browserReserve = browserCPU = browserCold = 0;
+  learn(7, 9800, 1, 100);
+  launches[0] = (Job){.pid = getpid(), .birth = birthof(&b), .launch = true, .key = 7,
+                      .stream = fd[0], .queued = now, .ticket = 1};
+  nLaunches = 1;
+  jobs[0] = (Job){.guarded = true, .priority = true, .material = true, .active = true,
+                  .mem = 30000, .last = now};
+  for (int i = 1; i <= 6; i++)
+    jobs[i] = (Job){.pid = getpid(), .held = true, .eligible = true, .material = true,
+                    .priority = true, .learned = true, .mem = 10, .estimateMem = 300,
+                    .queued = now, .ticket = i + 1};
+  nj = 7;
+  nextTicket = 7;
+  lastAdmission = now;
+  for (int i = 0; i < 100; i++) {
+    now += .2;
+    for (int k = 1; k <= 6; k++) jobs[k].predictionRevision = learnedRuns;
+    schedule(m);
+  }
+  assert(jobs[1].backfilled && jobs[2].backfilled && jobs[3].backfilled);
+  assert(jobs[4].held && jobs[5].held && jobs[6].held);
+  assert(line[0] == launches && launches[0].estimateMem == 9800 && launches[0].delay == MEMORY);
+  // Letting the lanes finish now makes room. Start nothing else before the head.
+  jobs[0].mem = m.budget - 9800 - 50;
+  jobs[1].active = jobs[1].backfilled = false;
+  jobs[1].material = false;
+  now += 10;
+  schedule(m);
+  assert(jobs[4].held && nLaunches == 1 && launches[0].delay == MEMORY);
+  jobs[2] = jobs[3] = jobs[1];
+  for (int k = 1; k <= 3; k++) jobs[k].mem = 0;
+  jobs[0].mem -= 500;
+  now += 2;
+  schedule(m);
+  unsigned char message = MEMORY;
+  while (read(fd[1], &message, 1) == 1) {}
+  assert(message == READY && jobs[4].held);
+  close(fd[1]);
+  assert((unlink("held") == 0 || errno == ENOENT) && fchdir(cwd) == 0 && rmdir(dir) == 0);
+  close(cwd);
+  nj = nLaunches = nWaiting = nPatterns = nGrants = 0;
+  puts("PASS small jobs pass a blocked browser on a saturated Mac without taking its place");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -1066,6 +1239,8 @@ int main(void) {
   test_headroom();
   test_warning_spacing();
   test_dependency_progress();
+  test_browser_forecast();
+  test_bypass();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

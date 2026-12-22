@@ -93,7 +93,7 @@ typedef struct {
   char exe[96];
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold, resident;
-  double blockedSince, fillLimit, spacing, probeSince;
+  double blockedSince, fillLimit, spacing, probeSince, stuckSince;
   enum Delay delay;
   int position;
   unsigned predictionRevision;
