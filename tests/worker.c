@@ -68,6 +68,28 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  /* Like a real test runner: a socket and a helper within milliseconds. */
+  if (argc == 3 && !strcmp(argv[1], "test") && !strcmp(argv[2], "escape")) {
+    FILE *log = fopen("started", "a");
+    if (!log) return 2;
+    fprintf(log, "%d\n", getpid());
+    fclose(log);
+    if (socket(AF_INET, SOCK_STREAM, 0) < 0) return 3;
+    pid_t child = fork();
+    if (child < 0) return 4;
+    if (!child) {
+      while (getppid() != 1 && access("finish", F_OK)) usleep(20000);
+      _exit(0);
+    }
+    size_t len = 40 * 1024 * 1024;
+    volatile unsigned char *heap = malloc(len);
+    if (!heap) return 5;
+    for (size_t i = 0; i < len; i += 4096) heap[i] = 1;
+    while (access("finish", F_OK)) usleep(20000);
+    waitpid(child, NULL, 0);
+    puts("clean output");
+    return 23;
+  }
   int timed = argc == 4 && !strcmp(argv[2], "--eval") && !strcmp(argv[3], "deadline");
   if (argc > 1 && !strcmp(argv[1], "cpu")) {
     volatile uint64_t work = 1;

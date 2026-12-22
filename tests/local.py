@@ -138,6 +138,9 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         wait(lambda: all(why(pid)["state"] == "waiting" for pid in jobs))
         held = [why(pid)["workers"][0]["pid"] for pid in jobs]
         assert len(set(held)) == 4 and held[2] == isolated
+        # A wrapped test has not started yet, so the wrapper itself is in line.
+        assert held.pop() == iso_wrapper and f"{iso_wrapper}  waiting" in status()
+        assert sp.run(["pgrep", "-P", str(iso_wrapper)], stdout=sp.DEVNULL).returncode == 1
         assert all(f"{pid}  waiting" in status() for pid in held)
         assert why(human)["state"] == "clear"
         for pid in (human, shell_job, shell_wrapper, iso_wrapper, helper):
@@ -187,6 +190,8 @@ with tempfile.TemporaryDirectory(prefix="devq-sandbox-terminal-") as tmp:
         (state / "meter.new").replace(state / "meter")
         wait(lambda: all(f"{pid}  running" in status() for pid in (worker, test, wrapped, *held, compiler)))
         assert "Released 8 " in status()
+        late = int(sp.check_output(["pgrep", "-P", str(iso_wrapper)]))
+        wait(lambda: f"{late}  running" in status())
         print("PASS terminal workers resume on recovery without stopping their agent sessions")
     finally:
         if daemon and daemon.poll() is None:

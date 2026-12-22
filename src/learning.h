@@ -217,8 +217,12 @@ static void finish(Job *j) {
       j->last - j->started - j->paused < OBSERVE || !j->active)
     return;
   double elapsed = j->last - j->started - j->paused;
-  if (elapsed > 3600 || j->wasParent || j->guarded)
+  if (elapsed > 3600 || (!j->granted && (j->wasParent || j->guarded)))
     return;
+  /* Remember what the wrapped command needed, including a small one, so its
+     next run asks for the right amount before it starts. */
+  if (j->commandKey)
+    learn(j->commandKey, j->peakMem, j->peakCPU, elapsed);
   if (!pattern(j->key) && !expensive(j->peakMem, j->peakCPU))
     return;
   learn(j->key, j->peakMem, j->peakCPU, elapsed);

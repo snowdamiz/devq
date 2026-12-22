@@ -105,6 +105,7 @@ static bool recover(void) {
   nj = 0;
   return true;
 }
+#include "launch.h"
 static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
   if (!j->terminalParent) return !(b->pbi_flags & PROC_FLAG_CONTROLT);
   char path[PROC_PIDPATHINFO_MAXSIZE];
@@ -118,7 +119,7 @@ static bool terminal_target(const Job *j, struct proc_bsdinfo *b) {
          current.image == j->image && current.key == j->key;
 }
 static bool valid_target(Job *j, struct proc_bsdinfo *b) {
-  return !dry && !j->guarded &&
+  return !dry && (!j->guarded || (j->granted && j->active)) &&
          !protected_name(j->exe) && same(j, b) && b->pbi_status != SSTOP &&
          !(b->pbi_flags & (PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) && terminal_target(j, b) &&
          b->pbi_ppid == (unsigned)j->ppid &&
@@ -437,6 +438,8 @@ static void collect(void) {
         break;
       pp = a->kp_eproc.e_ppid;
     }
+    if (nCommandGrants && !j->active && !j->held && j->material && !j->ticket)
+      claim_command(j);
     if (!j->active && !j->held && j->material && connected(j->pid)) {
       j->guarded = true;
       j->priorityOnly = true;
@@ -449,7 +452,7 @@ static void collect(void) {
 static double reserve(const Job *j) {
   /* Only fresh workers under admission control can claim a predicted peak.
      Existing work and session-like processes are charged at actual usage. */
-  if (j->guarded || j->priorityOnly)
+  if ((j->guarded || j->priorityOnly) && !j->granted)
     return j->mem;
   if (j->probe && !j->learned && now - j->admitted < 4)
     return fmax(j->mem, ramMiB / 64);
@@ -477,11 +480,14 @@ static enum Delay delay_for(Meter m, double used, double cost, double cpu, doubl
     return CPU;
   return READY;
 }
-#include "launch.h"
+/* A command waiting to start has the same rights as a paused worker. */
+static bool can_wait_as_worker(const Job *j) {
+  return (j->held && !j->launch) || (j->runLaunch && j->position);
+}
 /* Age can discount other jobs' speculative reservations only. Never waive
    a hard gate, the head's own forecast, or the cost of anything resident. */
 static bool can_review(const Job *j, Meter m, double resident, double extra) {
-  return j->held && !j->launch && j->delay == MEMORY && now - j->queued >= cfg.wait &&
+  return can_wait_as_worker(j) && j->delay == MEMORY && now - j->queued >= cfg.wait &&
          m.power.thermal == NOMINAL && !m.power.lidSleep &&
          m.level == 0 && m.pressure == 1 && m.cache >= cfg.cache && m.swap < cfg.lowSwap &&
          m.lag < cfg.goodLag && m.load < cfg.lowLoad && resident + extra <= m.budget;
@@ -545,7 +551,7 @@ static double observation_spacing(Meter m) {
    Give a large start or a cooperative launcher time to change the readings. */
 static double observeUntil;
 static bool small_waiter(Job *j) {
-  return j->held && !j->launch && reserve(j) <= ramMiB / 32;
+  return can_wait_as_worker(j) && reserve(j) <= ramMiB / 32;
 }
 static double small_spacing(Meter m, double gap) {
   if (gap <= .2 || m.level != 0 || m.pressure != 1 || m.power.thermal >= SERIOUS ||
@@ -631,6 +637,7 @@ static enum Delay capacity(Meter m, double used, double cost, double cpu, double
       !fits)
     m.pace = fmax(m.pace, OBSERVE / 2);
   j->spacing = m.pace;
+  j->squeeze = m.level > 0 && m.level < 1 && used + cost <= m.budget / (1 - m.level) ? m.cause : READY;
   return delay_for(m, used, cost, cpu, demand, empty);
 }
 /* Recheck the Mac between releases instead of draining a backlog from a
@@ -639,6 +646,9 @@ static double backlog_spacing(Meter m) {
   return m.cpu >= .95 ? OBSERVE : .2;
 }
 static double launch_gap(const Job *j, Meter m) {
+  /* Load averages lag a burst of tests. Keep fresh readings between starts. */
+  if (j->runLaunch && m.cpu < .65)
+    return .4;
   return m.power.thermal == FAIR && j->position && j->spacing > 0
              ? fmin(OBSERVE, j->spacing) : OBSERVE;
 }
@@ -683,8 +693,12 @@ static bool probe_ready(Job *j, Meter m, bool running) {
   bool sampled = !j->learned && !j->observing && j->material && j->eligible &&
                  j->estimateMem == 0 && j->peakMem >= j->mem && j->peakMem <= limit / 2 &&
                  now - j->queued >= OBSERVE && m.power.thermal == NOMINAL;
-  if (j->delay != MEMORY || !j->held || j->seeded || j->launch || j->pending ||
-      j->guarded || j->priorityOnly || j->last != now || j->mem <= 0 ||
+  bool command = j->runLaunch && j->position && m.power.thermal == NOMINAL &&
+                 reserve(j) <= limit && now - j->queued >= OBSERVE;
+  sampled |= command;
+  if (j->delay != MEMORY || (!j->held && !command) || j->seeded || (j->launch && !command) ||
+      j->pending || j->guarded || j->priorityOnly ||
+      (!command && (j->last != now || j->mem <= 0)) ||
       (!sampled && (!j->learned || j->estimateMem <= 0 || reserve(j) > limit)) ||
       m.cache < cfg.cache + 2 * (sampled ? limit : reserve(j)) || running || !recovering(m)) {
     j->probeSince = 0;
@@ -746,7 +760,7 @@ static bool bypass_window(Job *head, Meter m) {
 }
 static bool can_bypass(const Job *j, Meter m, double running, int lanes) {
   double cost = bypass_cost(j);
-  return !j->pending && (j->held || j->gitLaunch) && lanes < fmax(1, floor(cores / 4)) &&
+  return !j->pending && (j->held || j->gitLaunch || j->runLaunch) && lanes < fmax(1, floor(cores / 4)) &&
          cost <= ramMiB / 32 && running + cost <= ramMiB / 16 &&
          m.cache >= cfg.cache + ramMiB / 32 + cost;
 }
@@ -837,9 +851,20 @@ static void schedule(Meter m) {
   bool bypass = false;
   int lanes = 0;
   uint64_t through = 0;
-  double used = browserMem + browserReserve, resident = used, cpu = browserCPU;
+  expire_command_grants();
+  double used = browserMem + browserReserve + command_reserve(), resident = used, cpu = browserCPU;
   double cold = browserCold, parents = 0;
-  int n = nBrowsers;
+  int n = nBrowsers + nCommandGrants;
+  for (int i = 0; i < nCommandGrants; i++) {
+    CommandGrant *g = commandGrants + i;
+    cpu += g->cpu;
+    runningProbe |= g->probe;
+    if (g->backfilled) {
+      runningFills += g->mem;
+      lanes++;
+    }
+  }
+  busy |= nCommandGrants > 0;
   for (int i = 0; i < nj; i++) {
     Job *j = jobs + i;
     bool sleepingParent = j->waitingChild && j->guarded && !j->held &&
@@ -860,7 +885,7 @@ static void schedule(Meter m) {
     }
     if (j->pending)
       continue;
-    if (j->priorityOnly || !j->eligible) {
+    if ((j->priorityOnly || !j->eligible) && !j->granted) {
       if (j->held) {
         if (!release(j))
           continue;
@@ -893,6 +918,18 @@ static void schedule(Meter m) {
   int candidates = 0, nextLaunch = 0;
   for (int i = 0; i < nLaunches; i++) {
     Job *j = launches + i;
+    if (j->runLaunch) {
+      if (j->predictionRevision != learnedRuns)
+        predict(j);
+      if (!j->learned && !j->seeded) {
+        j->estimateMem = ramMiB / 64;
+        j->estimateCPU = 1;
+      }
+      /* Leave a small Mac able to start a command that once grew too large. */
+      j->estimateMem = fmin(j->estimateMem, ramMiB / 4);
+      line[candidates++] = j;
+      continue;
+    }
     bool browser = !j->gitLaunch && nBrowsers;
     j->estimateMem = j->gitLaunch ? ramMiB / 64 : browser_forecast(j->key);
     j->estimateCPU = browser ? browserCPU / nBrowsers : .5;
@@ -934,7 +971,7 @@ static void schedule(Meter m) {
     double demand = fmax(j->cpu, j->estimateCPU);
     j->delay = j->pending ? RELEASE_PENDING
                : blocked  ? (nWaiting ? FIFO : PACE)
-                          : capacity(m, used, extra, cpu, demand, n == 0 && !j->launch, j);
+                          : capacity(m, used, extra, cpu, demand, n == 0 && (!j->launch || j->runLaunch), j);
     j->delay = pace_waiter(j, m, j->delay);
     bool safety = stale_reservations(j, m, resident, extra);
     if (safety)
@@ -965,7 +1002,7 @@ static void schedule(Meter m) {
           through = j->fillThrough;
         }
       }
-    } else if (blocked && room > 0 && j->delay == FIFO && j->held && !j->launch &&
+    } else if (blocked && room > 0 && j->delay == FIFO && can_wait_as_worker(j) &&
                j->ticket <= through && reserve(j) <= room &&
                capacity(m, used, extra, cpu, demand, false, j) == READY) {
       fill = true;
@@ -1000,7 +1037,9 @@ static void schedule(Meter m) {
         continue;
       if (j->delay == READY) {
         lastLaunch = now;
-        if (!j->gitLaunch)
+        if (j->runLaunch)
+          grant_command(j, fill, probe);
+        else if (!j->gitLaunch)
           grant_browser(j);
         if (j->position)
           released++;

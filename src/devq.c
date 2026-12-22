@@ -55,7 +55,7 @@ static const char *const reasons[REASONS] = {"ready",
                                              "critical memory pressure",
                                              "swap traffic",
                                              "scheduler wake delay",
-                                             "CPU backlog",
+                                             "high load",
                                              "low memory headroom",
                                              "spacing out starts",
                                              "memory budget",
@@ -94,11 +94,11 @@ typedef struct {
   double mem, cpu, peakMem, peakCPU, started, queued, paused, admitted, last, consumed;
   double estimateMem, estimateCPU, quietSince, cold, resident;
   double blockedSince, fillLimit, spacing, probeSince, stuckSince;
-  enum Delay delay;
+  enum Delay delay, squeeze;
   int position;
   unsigned predictionRevision;
-  uint64_t ticket, fillThrough;
-  bool launch, gitLaunch, detachedTest, testRunner, sessionLeader, gitReader, managed;
+  uint64_t ticket, fillThrough, commandKey;
+  bool launch, gitLaunch, runLaunch, granted, detachedTest, testRunner, sessionLeader, gitReader, managed;
   int stream;
   bool eligible, held, active, observing, waitingChild, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted, probe;
@@ -157,6 +157,7 @@ static void print_config(FILE *f) {
 #include "learning.h"
 #include "meter.h"
 #include "discovery.h"
+#include "commands.h"
 #include "trees.h"
 #include "queue.h"
 #include "report.h"

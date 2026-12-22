@@ -15,7 +15,7 @@ static void publish_waits(void) {
   fprintf(f, "v1 %d %llu %.6f %d\n", getpid(), birthof(&owner), now, n);
   for (int i = 0; i < n; i++) {
     Job *j = line[i];
-    fprintf(f, "%d %llu %.6f %d %d\n", j->pid, j->birth, j->queued, j->position, j->delay);
+    fprintf(f, "%d %llu %.6f %d %d\n", j->pid, j->birth, j->queued, j->position, shown_delay(j));
   }
   /* Existing wrappers ignore this suffix and still verify stopped workers. */
   for (int i = 0; i < n; i++)
@@ -33,7 +33,7 @@ typedef struct {
   uint64_t birth;
   double since;
 } Notice;
-static Notice notices[MAXJ + SOMAXCONN];
+static Notice notices[MAXJ + MAXL];
 static bool in_tree(int pid, int root) {
   if (!root)
     return true;
@@ -330,7 +330,7 @@ static int client_main(const char *state, int argc, char **argv) {
     return 2;
   if (EQ(argv[0], "wait")) {
     if (argc == 2 && EQ(argv[1], "browser"))
-      return await_launch(state, false);
+      return await_launch(state, BROWSER_LAUNCH, NULL);
     if (argc == 2 && IS(argv[1], "--help", "-h")) {
       puts("devq wait browser\nWait for one launch. Start the browser only on exit 0.");
       return 0;
@@ -344,6 +344,7 @@ static int client_main(const char *state, int argc, char **argv) {
     if (EQ(argv[0], "run"))
       puts("devq run -- COMMAND [ARGS...]\n"
            "Run the command once. DevQ reports queue holds and releases on stderr.\n"
+           "Recognized tests, builds and heavy Git commands wait before they start.\n"
            "A hold resumes automatically. External deadlines keep running.\n"
            "Example: devq run -- make test");
     else
@@ -361,7 +362,11 @@ static int client_main(const char *state, int argc, char **argv) {
       char **cmd = argv + offset;
       if (EQ(base(cmd[0]), "git") && git_mode(argc - offset, cmd) != GIT_SKIP &&
           !interactive_args(argc - offset, cmd) && !snapshot() && !inside_git(getppid())) {
-        int result = await_launch(state, true);
+        int result = await_launch(state, GIT_LAUNCH, NULL);
+        if (result)
+          return result;
+      } else if (heavy_command(argc - offset, cmd, 0)) {
+        int result = await_command(state);
         if (result)
           return result;
       }

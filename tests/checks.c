@@ -1134,6 +1134,123 @@ static void test_bypass(void) {
   puts("PASS small jobs pass a blocked browser on a saturated Mac without taking its place");
 }
 
+static bool heavy(const char *text) {
+  char copy[512], *av[48];
+  int n = 0;
+  strlcpy(copy, text, sizeof(copy));
+  for (char *p = strtok(copy, "\t"); p; p = strtok(NULL, "\t")) av[n++] = p;
+  return heavy_command(n, av, 0);
+}
+static void test_commands(void) {
+  const char *const yes[] = {
+      "bun\ttest\t--timeout=60000\t./src/store", "/opt/bin/bun\trun\tcheck:types", "npm\ttest",
+      "npm\t-w\tweb\trun\tbuild", "pnpm\t--filter\tweb\ttest", "yarn\tlint", "npx\t--yes\tvitest\trun",
+      "pnpm\texec\ttsc\t-b", "cargo\t+nightly\ttest", "cargo\tclippy", "go\tbuild\t./...",
+      "make\t-j8", "node\t--test", "node\tscripts/build.mjs", "python3\t-m\tpytest\t-q",
+      "timeout\t600\tcargo\ttest", "env\tCI=1\tbun\ttest", "CI=1\tnpm\ttest", "xcodebuild\t-scheme\tA",
+      "bash\t-lc\tcd app && FOO='a b' bun test ./src", "sh\tscripts/run-tests.sh", "uv\trun\tpytest",
+      "sh\t-c\techo hi; (cargo build)", "sh\t-e\tcheck.sh", "cmake\t--build\tout", "turbo\trun\tbuild"};
+  const char *const no[] = {
+      "bun\ttest\t--watch", "bun\trun\tdev", "npm\tinstall", "npm\trun\tstart", "cargo\t--version",
+      "vitest\t--ui", "node\tserver.js", "node\t-e\ttest", "python3\t/tmp/par.py", "git\tfetch",
+      "sleep\t5", "./heron\tgate", "bash\t-c\techo done", "rg\ttest", "env", "sh", "cargo\trun",
+      "bash\t-c\tls | cat", "cp\ttest\tbuild", "make\t--help", "timeout\t5", "CI=1"};
+  for (size_t i = 0; i < COUNT(yes); i++)
+    if (!heavy(yes[i])) { fprintf(stderr, "Missed: %s\n", yes[i]); abort(); }
+  for (size_t i = 0; i < COUNT(no); i++)
+    if (heavy(no[i])) { fprintf(stderr, "Unexpected: %s\n", no[i]); abort(); }
+  char junk[9000];
+  memset(junk, 'a', sizeof(junk));
+  junk[sizeof(junk) - 1] = 0;
+  char *big[] = {"sh", "-c", junk};
+  assert(!heavy_command(3, big, 0));
+  for (int i = 0; i < 4000; i += 2) junk[i] = " ;"[i % 4 == 0];
+  junk[4000] = 0;
+  assert(!heavy_command(3, big, 0));
+  puts("PASS tests and builds are recognized before they start, sessions and other commands are not");
+}
+static void test_shown_reason(void) {
+  cores = 15;
+  ramMiB = 49152;
+  cfg = defaults(cores, ramMiB);
+  now = 4000;
+  lastAdmission = now - 100;
+  coldTotal = coldCredit = parentCredit = 0;
+  /* The queue head seen at load 60 with an 8 GiB job. */
+  Meter m = {.load = 60, .cpu = 1, .pressure = 1, .ram = ramMiB, .wired = 5000, .cache = 13000, .lag = 3};
+  setlevel(&m);
+  assert(m.level > 0 && m.level < 1 && m.cause == LOAD);
+  Job j = {.held = true, .estimateMem = 8000};
+  j.delay = capacity(m, 16000, 8000, 1, 1, false, &j);
+  assert(j.delay == MEMORY && shown_delay(&j) == LOAD);
+  j.delay = capacity(m, 36000, 8000, 1, 1, false, &j);
+  assert(j.delay == MEMORY && shown_delay(&j) == MEMORY);
+  m.load = 10;
+  setlevel(&m);
+  j.delay = capacity(m, 36000, 8000, 1, 1, false, &j);
+  assert(j.delay == MEMORY && shown_delay(&j) == MEMORY);
+  j.delay = FIFO;
+  assert(shown_delay(&j) == FIFO);
+  puts("PASS a budget shrunk by load is reported as load, a real memory limit as memory");
+}
+static void test_command_grants(void) {
+  struct proc_bsdinfo b;
+  assert(info(getpid(), &b));
+  now = 5000;
+  nCommandGrants = nj = 0;
+  Job request = {.pid = getpid(), .birth = birthof(&b), .launch = true, .runLaunch = true,
+                 .key = 77, .estimateMem = 900, .estimateCPU = 2};
+  grant_command(&request, true, false);
+  assert(command_reserve() == 900);
+  Job stranger = {.pid = 1, .ppid = 1}, worker = {.ppid = getpid(), .estimateMem = 300, .mem = 50, .material = true};
+  claim_command(&stranger);
+  assert(!stranger.granted && nCommandGrants == 1);
+  claim_command(&worker);
+  assert(worker.granted && worker.active && worker.managed && worker.backfilled);
+  assert(worker.estimateMem == 900 && worker.commandKey == 77 && !nCommandGrants);
+  /* A helper or a socket must not cancel the reservation. */
+  worker.guarded = worker.priorityOnly = worker.wasParent = true;
+  assert(reserve(&worker) == 900 && !strcmp(label(&worker), "running"));
+  Job second = {.ppid = getpid()};
+  claim_command(&second);
+  assert(!second.granted);
+  /* The next run asks for what this one used. */
+  nPatterns = 0;
+  worker.key = 5;
+  worker.learnable = true;
+  worker.started = now - 20;
+  worker.last = now;
+  worker.peakMem = 1200;
+  worker.peakCPU = 3;
+  finish(&worker);
+  assert(pattern(77) && pattern(77)->mem == 1200 && pattern(5));
+  grant_command(&request, false, false);
+  now += COMMAND_START - 1;
+  expire_command_grants();
+  assert(nCommandGrants == 1);
+  now += 2;
+  expire_command_grants();
+  assert(!nCommandGrants);
+  grant_command(&request, false, false);
+  commandGrants[0].birth++;
+  expire_command_grants();
+  assert(!nCommandGrants);
+  /* A nested wrapper takes over the unused admission. */
+  grant_command(&request, false, false);
+  Job inner = {.pid = getpid(), .birth = birthof(&b), .ppid = getpid()};
+  assert(nested_command(&inner) && nCommandGrants == 1);
+  nCommandGrants = 0;
+  assert(!nested_command(&inner));
+  jobs[0] = (Job){.pid = getppid(), .testRunner = true, .active = true};
+  nj = 1;
+  inner.ppid = getpid();
+  assert(nested_command(&inner));
+  jobs[0].held = true;
+  assert(!nested_command(&inner));
+  nj = nPatterns = 0;
+  puts("PASS one admission covers a command's first heavy worker, survives helpers and expires");
+}
+
 int main(void) {
   hardware();
   assert(tickSeconds > 0);
@@ -1241,6 +1358,9 @@ int main(void) {
   test_dependency_progress();
   test_browser_forecast();
   test_bypass();
+  test_commands();
+  test_shown_reason();
+  test_command_grants();
   puts("PASS observed ranges, session exclusions, private signatures, spike response, outlier "
        "decay, incomplete runs");
 }

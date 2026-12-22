@@ -8,12 +8,22 @@ static const struct sockaddr_un endpoint = {
     .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX, .sun_path = "browser.sock"};
 static const struct sockaddr_un gitEndpoint = {
     .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX, .sun_path = "git.sock"};
-static int listener = -1, gitListener = -1;
-static Job launches[SOMAXCONN];
+static const struct sockaddr_un runEndpoint = {
+    .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX, .sun_path = "run.sock"};
+enum LaunchKind { BROWSER_LAUNCH, GIT_LAUNCH, RUN_LAUNCH, LAUNCH_KINDS };
+static const struct sockaddr_un *const endpoints[LAUNCH_KINDS] = {&endpoint, &gitEndpoint, &runEndpoint};
+static int listener = -1, gitListener = -1, runListener = -1;
+#define MAXL 1024
+static Job launches[MAXL];
 static int nLaunches;
 static double lastLaunch = -1e8;
 static uint64_t nextTicket;
-static Job *line[MAXJ + SOMAXCONN];
+/* Load, paging or slow wake-ups shrink the memory budget. When a job would fit
+   the full budget, name what shrank it. Scheduling still sees MEMORY. */
+static enum Delay shown_delay(const Job *j) {
+  return j->delay == MEMORY && j->squeeze ? j->squeeze : j->delay;
+}
+static Job *line[MAXJ + MAXL];
 static int nWaiting;
 
 static int by_ticket(const void *a, const void *b) {
@@ -36,6 +46,92 @@ static int launch_socket(const struct sockaddr_un *address) {
   return -1;
 }
 
+/* An admitted command has started, but its first heavy worker has not shown
+   up yet. Hold its forecast and pass the admission on to that worker, so one
+   command never waits twice. The wrapper keeps its PID for the whole run. */
+typedef struct {
+  pid_t pid;
+  uint64_t birth, key;
+  double at, mem, cpu;
+  bool backfilled, probe;
+} CommandGrant;
+#define COMMAND_START 30.
+static CommandGrant commandGrants[256];
+static int nCommandGrants;
+static void grant_command(const Job *j, bool fill, bool probe) {
+  if (nCommandGrants < (int)COUNT(commandGrants))
+    commandGrants[nCommandGrants++] = (CommandGrant){j->pid, j->birth, j->key, now, j->estimateMem,
+                                                     j->estimateCPU, fill, probe};
+}
+static void drop_command_grant(int i) {
+  memmove(commandGrants + i, commandGrants + i + 1,
+          (size_t)(--nCommandGrants - i) * sizeof(*commandGrants));
+}
+static void expire_command_grants(void) {
+  for (int i = nCommandGrants - 1; i >= 0; i--) {
+    struct proc_bsdinfo b;
+    if (now - commandGrants[i].at >= COMMAND_START || !info(commandGrants[i].pid, &b) ||
+        birthof(&b) != commandGrants[i].birth)
+      drop_command_grant(i);
+  }
+}
+/* Read live parents. A new process can be missing from this scan's snapshot. */
+static int command_grant(pid_t pid) {
+  struct proc_bsdinfo b;
+  for (int depth = 0; nCommandGrants && pid > 1 && depth < 48 && info(pid, &b); depth++) {
+    for (int i = 0; i < nCommandGrants; i++)
+      if (commandGrants[i].pid == pid && commandGrants[i].birth == birthof(&b))
+        return i;
+    pid = (pid_t)b.pbi_ppid;
+  }
+  return -1;
+}
+static double command_reserve(void) {
+  double total = 0;
+  for (int i = 0; i < nCommandGrants; i++)
+    total += commandGrants[i].mem;
+  return total;
+}
+static void claim_command(Job *j) {
+  int i = command_grant(j->ppid);
+  if (i < 0)
+    return;
+  CommandGrant g = commandGrants[i];
+  drop_command_grant(i);
+  j->granted = j->active = true;
+  j->managed = !dry;
+  j->admitted = now;
+  j->commandKey = g.key;
+  j->estimateMem = fmax(j->estimateMem, g.mem);
+  j->estimateCPU = fmax(j->estimateCPU, g.cpu);
+  j->backfilled = g.backfilled;
+  j->probe = g.probe;
+}
+/* A nested wrapper inherits its parent's unused admission. A command started
+   by a running test must not wait while that test's own deadline runs. */
+static bool nested_command(const Job *j) {
+  int i = command_grant(j->ppid);
+  if (i >= 0) {
+    commandGrants[i].pid = j->pid;
+    commandGrants[i].birth = j->birth;
+    commandGrants[i].at = now;
+    if (j->learned) {
+      commandGrants[i].key = j->key;
+      commandGrants[i].mem = fmax(commandGrants[i].mem, j->estimateMem);
+    }
+    return true;
+  }
+  struct proc_bsdinfo b;
+  pid_t pid = j->ppid;
+  for (int depth = 0; pid > 1 && depth < 48 && info(pid, &b); depth++) {
+    Job *parent = find(jobs, nj, pid);
+    if (parent && parent->testRunner && !parent->held)
+      return true;
+    pid = (pid_t)b.pbi_ppid;
+  }
+  return false;
+}
+
 static bool still_waiting(Job *j) {
   char data;
   struct proc_bsdinfo b;
@@ -43,6 +139,9 @@ static bool still_waiting(Job *j) {
          info(j->pid, &b) && birthof(&b) == j->birth;
 }
 
+static enum LaunchKind launch_kind(const Job *j) {
+  return j->runLaunch ? RUN_LAUNCH : j->gitLaunch ? GIT_LAUNCH : BROWSER_LAUNCH;
+}
 static void accept_launches(void) {
   int keep = 0;
   for (int i = 0; i < nLaunches; i++) {
@@ -55,17 +154,15 @@ static void accept_launches(void) {
       close(j->stream);
   }
   nLaunches = keep;
-  /* Merge the two streams by arrival within this scan. Preserve acceptance
+  /* Merge the streams by arrival within this scan. Preserve acceptance
      order on each socket, and every previously issued ticket. */
   int first = keep;
-  for (int i = 0; i < 32 && nLaunches < SOMAXCONN && nLaunches + nj < MAXJ; i++) {
-    bool git = i >= 16;
-    int source = git ? gitListener : listener;
-    int fd = source >= 0 ? accept(source, NULL, NULL) : -1;
+  const int sources[LAUNCH_KINDS] = {listener, gitListener, runListener};
+  for (int i = 0; i < 16 * LAUNCH_KINDS && nLaunches < MAXL && nLaunches + nj < MAXJ; i++) {
+    enum LaunchKind kind = i / 16;
+    int fd = sources[kind] >= 0 ? accept(sources[kind], NULL, NULL) : -1;
     if (fd < 0) {
-      if (git)
-        break;
-      i = 15;
+      i = 16 * (kind + 1) - 1;
       continue;
     }
     pid_t pid;
@@ -77,11 +174,21 @@ static void accept_launches(void) {
       continue;
     }
     Job request = {.pid = pid, .ppid = b.pbi_ppid, .birth = birthof(&b), .launch = true,
-                   .key = git ? 0 : launcher_key(b.pbi_ppid),
-                   .stream = fd, .queued = now, .gitLaunch = git};
-    strlcpy(request.exe, git ? "Git launch" : "Browser launch", sizeof(request.exe));
+                   .key = kind == BROWSER_LAUNCH ? launcher_key(b.pbi_ppid) : 0,
+                   .stream = fd, .queued = now, .gitLaunch = kind == GIT_LAUNCH,
+                   .runLaunch = kind == RUN_LAUNCH};
+    strlcpy(request.exe, kind == GIT_LAUNCH ? "Git launch" : "Browser launch", sizeof(request.exe));
+    if (request.runLaunch) {
+      describe_command(&request);
+      if (nested_command(&request)) {
+        unsigned char reply = READY;
+        send(fd, &reply, 1, MSG_NOSIGNAL);
+        close(fd);
+        continue;
+      }
+    }
     int pos = nLaunches++;
-    while (git && pos > first && !launches[pos - 1].gitLaunch &&
+    while (kind && pos > first && launch_kind(launches + pos - 1) != kind &&
            launches[pos - 1].birth > request.birth) {
       launches[pos] = launches[pos - 1];
       pos--;
@@ -92,7 +199,7 @@ static void accept_launches(void) {
 
 /* A heartbeat bounds how long a client can wait on a wedged controller. */
 static bool notify_launch(Job *j) {
-  unsigned char reply = j->delay;
+  unsigned char reply = shown_delay(j);
   if (reply != READY && j->position && now - j->last < 2)
     return true;
   bool sent = send(j->stream, &reply, 1, MSG_NOSIGNAL) == 1;
@@ -104,10 +211,15 @@ static bool notify_launch(Job *j) {
   return sent;
 }
 
-static int await_launch(const char *state, bool git) {
+/* 0 starts the command. 3 never does. LOST means the controller went away
+   after the request was submitted. */
+#define LOST (-1)
+static int await_launch(const char *state, enum LaunchKind kind, double *heard) {
+  static const char *const labels[] = {"Browser", "Git", "Command"};
+  static double next, asked;
   pid_t parent = getppid();
-  const struct sockaddr_un *address = git ? &gitEndpoint : &endpoint;
-  const char *label = git ? "Git" : "Browser";
+  const struct sockaddr_un *address = endpoints[kind];
+  const char *label = labels[kind];
   int cwd = open(".", O_RDONLY | O_DIRECTORY);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   struct timeval timeout = {.tv_sec = 7};
@@ -123,22 +235,31 @@ static int await_launch(const char *state, bool git) {
   if (!connected) {
     if (fd >= 0)
       close(fd);
+    if (kind == RUN_LAUNCH)
+      return LOST;
     /* Preserve run's normal offline behavior. Never start after a lost
        connection once a request was submitted. */
-    if (git && (error == ENOENT || error == ECONNREFUSED))
+    if (kind == GIT_LAUNCH && (error == ENOENT || error == ECONNREFUSED))
       return 0;
     fprintf(stderr, "[DevQ] Cannot request %s admission. Check devq status.\n", label);
     return 3;
   }
   unsigned char reason;
-  double next = 0;
+  if (!asked)
+    asked = mono();
   while (recv(fd, &reason, 1, 0) == 1 && reason < REASONS) {
-    if (getppid() != parent)
-      break;
+    /* A detached command outlives the shell that launched it. */
+    if (kind != RUN_LAUNCH && getppid() != parent) {
+      close(fd);
+      fprintf(stderr, "[DevQ] %s launcher exited. Nothing was started.\n", label);
+      return 3;
+    }
+    if (heard)
+      *heard = mono();
     if (reason == READY) {
       close(fd);
       if (next)
-        fprintf(stderr, "[DevQ] %s launch admitted.\n", label);
+        fprintf(stderr, "[DevQ] %s launch admitted after %.1fs.\n", label, mono() - asked);
       return 0;
     }
     if (mono() >= next) {
@@ -148,6 +269,24 @@ static int await_launch(const char *state, bool git) {
     }
   }
   close(fd);
+  if (kind == RUN_LAUNCH)
+    return LOST;
   fprintf(stderr, "[DevQ] %s admission interrupted. Check devq status.\n", label);
   return 3;
+}
+/* DevQ releases paused work when it stops, so a waiting command starts then
+   too. Ask again first, since a restart takes a few seconds. */
+static int await_command(const char *state) {
+  double heard = 0;
+  int result;
+  while ((result = await_launch(state, RUN_LAUNCH, &heard)) == LOST) {
+    if (!heard)
+      return 0;
+    if (mono() - heard > 20) {
+      fprintf(stderr, "[DevQ] Controller unavailable. Starting the command without it.\n");
+      return 0;
+    }
+    usleep(250000);
+  }
+  return result;
 }
