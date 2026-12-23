@@ -181,8 +181,10 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-') as tmp:
     d.kill();d.wait(timeout=2);assert stopped(worker)
     assert why(worker.pid,3)['state']=='unknown'
     ok('a stale snapshot from a crashed controller cannot report a hold')
-    d=daemon();check(lambda:not stopped(worker));assert stopped(external)
-    ok('recovery after simulated controller crash')
+    d=daemon();check(lambda:why()['state']=='waiting' and why()['workers'][0]['pid']==worker.pid)
+    time.sleep(1);assert stopped(worker) and stopped(external)
+    ok('a new controller adopts paused work after a simulated crash')
+    stop_fixture(worker);check(lambda:why()['state']=='clear')
     worker=make('aster','idle');check(lambda:stopped(worker))
     check(lambda:any(w['wait_seconds']>=6.2 for w in why(worker.pid)['workers']),9)
     assert stopped(worker) and why(worker.pid)['workers'][0]['reason']=='critical memory pressure'

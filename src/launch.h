@@ -28,7 +28,14 @@ static int nWaiting;
 
 static int by_ticket(const void *a, const void *b) {
   const Job *x = *(Job *const *)a, *y = *(Job *const *)b;
-  return (x->ticket > y->ticket) - (x->ticket < y->ticket);
+  if (x->expedited != y->expedited)
+    return x->expedited ? -1 : 1;
+  if (x->ticket != y->ticket)
+    return x->ticket < y->ticket ? -1 : 1;
+  /* Workers of one command share its ticket. */
+  if (x->birth != y->birth)
+    return x->birth < y->birth ? -1 : 1;
+  return (x->pid > y->pid) - (x->pid < y->pid);
 }
 
 static int launch_socket(const struct sockaddr_un *address) {
@@ -46,22 +53,87 @@ static int launch_socket(const struct sockaddr_un *address) {
   return -1;
 }
 
+/* Queue places from before a restart. A paused worker or a reconnecting
+   command gets its ticket and its original waiting time back. */
+typedef struct {
+  pid_t pid;
+  uint64_t birth, ticket;
+  double since;
+} Place;
+static Place places[MAXJ + MAXL];
+static int nPlaces;
+static void load_places(void) {
+  int owner, total, position, reason;
+  uint64_t birth;
+  double stamp;
+  nPlaces = 0;
+  FILE *f = fopen("waiting", "r");
+  if (!f)
+    return;
+  if (fscanf(f, "v1 %d %llu %lf %d", &owner, &birth, &stamp, &total) == 4 &&
+      total <= (int)COUNT(places) && stamp <= mono())
+    while (nPlaces < total) {
+      Place *p = places + nPlaces;
+      if (fscanf(f, "%d %llu %lf %d %d", &p->pid, &p->birth, &p->since, &position, &reason) != 5 ||
+          position != nPlaces + 1 || !(p->since > 0 && p->since <= stamp))
+        break;
+      p->ticket = (uint64_t)++nPlaces;
+    }
+  fclose(f);
+  nextTicket = (uint64_t)nPlaces;
+}
+static void restore_place(Job *j) {
+  for (int i = 0; i < nPlaces; i++)
+    if (places[i].pid == j->pid && places[i].birth == j->birth) {
+      j->ticket = places[i].ticket;
+      j->queued = places[i].since;
+      return;
+    }
+}
+
+/* A recognized command waited for its turn once. Its later workers keep that
+   place, so a started build finishes before newer work instead of going to the
+   back for every compiler. Each worker still has to fit. */
+static Place commands[MAXL];
+static int nCommands;
+static uint64_t command_ticket(pid_t pid) {
+  struct proc_bsdinfo b;
+  for (int depth = 0; nCommands && pid > 1 && depth < 48 && info(pid, &b); depth++) {
+    for (int i = 0; i < nCommands; i++)
+      if (commands[i].pid == pid && commands[i].birth == birthof(&b))
+        return commands[i].ticket;
+    pid = (pid_t)b.pbi_ppid;
+  }
+  return 0;
+}
+static void expire_commands(void) {
+  int keep = 0;
+  struct proc_bsdinfo b;
+  for (int i = 0; i < nCommands; i++)
+    if (info(commands[i].pid, &b) && birthof(&b) == commands[i].birth)
+      commands[keep++] = commands[i];
+  nCommands = keep;
+}
+
 /* An admitted command has started, but its first heavy worker has not shown
    up yet. Hold its forecast and pass the admission on to that worker, so one
    command never waits twice. The wrapper keeps its PID for the whole run. */
 typedef struct {
   pid_t pid;
-  uint64_t birth, key;
+  uint64_t birth, key, shared;
   double at, mem, cpu;
-  bool backfilled, probe;
+  bool backfilled, probe, expedited;
 } CommandGrant;
 #define COMMAND_START 30.
 static CommandGrant commandGrants[256];
 static int nCommandGrants;
 static void grant_command(const Job *j, bool fill, bool probe) {
   if (nCommandGrants < (int)COUNT(commandGrants))
-    commandGrants[nCommandGrants++] = (CommandGrant){j->pid, j->birth, j->key, now, j->estimateMem,
-                                                     j->estimateCPU, fill, probe};
+    commandGrants[nCommandGrants++] = (CommandGrant){
+        j->pid, j->birth, j->key, j->sharedKey, now, j->estimateMem, j->estimateCPU,
+        fill, probe, j->expedited};
+  if (j->ticket && nCommands < (int)COUNT(commands))
+    commands[nCommands++] = (Place){j->pid, j->birth, j->ticket, j->queued};
 }
 static void drop_command_grant(int i) {
   memmove(commandGrants + i, commandGrants + i + 1,
@@ -102,6 +174,7 @@ static void claim_command(Job *j) {
   j->managed = !dry;
   j->admitted = now;
   j->commandKey = g.key;
+  j->sharedKey = g.shared;
   j->estimateMem = fmax(j->estimateMem, g.mem);
   j->estimateCPU = fmax(j->estimateCPU, g.cpu);
   j->backfilled = g.backfilled;
@@ -117,6 +190,7 @@ static bool nested_command(const Job *j) {
     commandGrants[i].at = now;
     if (j->learned) {
       commandGrants[i].key = j->key;
+      commandGrants[i].shared = j->sharedKey;
       commandGrants[i].mem = fmax(commandGrants[i].mem, j->estimateMem);
     }
     return true;
@@ -176,7 +250,7 @@ static void accept_launches(void) {
     Job request = {.pid = pid, .ppid = b.pbi_ppid, .birth = birthof(&b), .launch = true,
                    .key = kind == BROWSER_LAUNCH ? launcher_key(b.pbi_ppid) : 0,
                    .stream = fd, .queued = now, .gitLaunch = kind == GIT_LAUNCH,
-                   .runLaunch = kind == RUN_LAUNCH};
+                   .runLaunch = kind == RUN_LAUNCH, .expedited = expedited(pid)};
     strlcpy(request.exe, kind == GIT_LAUNCH ? "Git launch" : "Browser launch", sizeof(request.exe));
     if (request.runLaunch) {
       describe_command(&request);
@@ -187,6 +261,8 @@ static void accept_launches(void) {
         continue;
       }
     }
+    request.ticket = command_ticket(request.ppid);
+    restore_place(&request);
     int pos = nLaunches++;
     while (kind && pos > first && launch_kind(launches + pos - 1) != kind &&
            launches[pos - 1].birth > request.birth) {
@@ -211,13 +287,14 @@ static bool notify_launch(Job *j) {
   return sent;
 }
 
-/* 0 starts the command. 3 never does. LOST means the controller went away
-   after the request was submitted. */
+/* 0 starts the command. 3 never does. LOST means the controller went away. */
 #define LOST (-1)
 static int await_launch(const char *state, enum LaunchKind kind, double *heard) {
   static const char *const labels[] = {"Browser", "Git", "Command"};
   static double next, asked;
-  pid_t parent = getppid();
+  static pid_t parent;
+  if (!parent)
+    parent = getppid();
   const struct sockaddr_un *address = endpoints[kind];
   const char *label = labels[kind];
   int cwd = open(".", O_RDONLY | O_DIRECTORY);
@@ -235,7 +312,7 @@ static int await_launch(const char *state, enum LaunchKind kind, double *heard) 
   if (!connected) {
     if (fd >= 0)
       close(fd);
-    if (kind == RUN_LAUNCH)
+    if (kind == RUN_LAUNCH || *heard)
       return LOST;
     /* Preserve run's normal offline behavior. Never start after a lost
        connection once a request was submitted. */
@@ -254,8 +331,7 @@ static int await_launch(const char *state, enum LaunchKind kind, double *heard) 
       fprintf(stderr, "[DevQ] %s launcher exited. Nothing was started.\n", label);
       return 3;
     }
-    if (heard)
-      *heard = mono();
+    *heard = mono();
     if (reason == READY) {
       close(fd);
       if (next)
@@ -269,24 +345,27 @@ static int await_launch(const char *state, enum LaunchKind kind, double *heard) 
     }
   }
   close(fd);
-  if (kind == RUN_LAUNCH)
-    return LOST;
-  fprintf(stderr, "[DevQ] %s admission interrupted. Check devq status.\n", label);
-  return 3;
+  return LOST;
 }
-/* DevQ releases paused work when it stops, so a waiting command starts then
-   too. Ask again first, since a restart takes a few seconds. */
-static int await_command(const char *state) {
+/* A restart takes a few seconds and keeps the queue, so ask again first.
+   DevQ releases paused work when it is turned off. A waiting command starts
+   then too, while a browser or Git request never starts unapproved. */
+static int await_admission(const char *state, enum LaunchKind kind) {
   double heard = 0;
   int result;
-  while ((result = await_launch(state, RUN_LAUNCH, &heard)) == LOST) {
-    if (!heard)
-      return 0;
-    if (mono() - heard > 20) {
-      fprintf(stderr, "[DevQ] Controller unavailable. Starting the command without it.\n");
-      return 0;
+  while ((result = await_launch(state, kind, &heard)) == LOST) {
+    if (heard && mono() - heard <= 20) {
+      usleep(250000);
+      continue;
     }
-    usleep(250000);
+    if (kind != RUN_LAUNCH) {
+      fprintf(stderr, "[DevQ] %s admission interrupted. Check devq status.\n",
+              kind == GIT_LAUNCH ? "Git" : "Browser");
+      return 3;
+    }
+    if (heard)
+      fprintf(stderr, "[DevQ] Controller unavailable. Starting the command without it.\n");
+    return 0;
   }
   return result;
 }

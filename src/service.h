@@ -43,8 +43,13 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && EQ(argv[1], "validate"))
     return conf() ? 0 : 4;
+  /* Read-only rehearsal of a restart, safe beside a running controller. */
+  if (argc == 2 && EQ(argv[1], "adoptable")) {
+    dry = true;
+    return load_learning() && adopt(true) ? 0 : 6;
+  }
   if (argc != 2 || !IS(argv[1], "preview", "serve", "recover")) {
-    fprintf(stderr, "usage: devqd preview|defaults|validate|serve|recover\n");
+    fprintf(stderr, "usage: devqd preview|defaults|validate|adoptable|serve|recover\n");
     return 2;
   }
   umask(077);
@@ -57,7 +62,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Cannot read local learning state\n");
       return 5;
     }
-    if (!recover()) {
+    if (EQ(argv[1], "recover") ? !recover() : !adopt(false)) {
       fprintf(stderr, "DevQ could not confirm recovery. Retained the hold journal.\n");
       return 6;
     }

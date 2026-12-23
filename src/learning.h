@@ -223,6 +223,8 @@ static void finish(Job *j) {
      next run asks for the right amount before it starts. */
   if (j->commandKey)
     learn(j->commandKey, j->peakMem, j->peakCPU, elapsed);
+  if (j->sharedKey)
+    learn(j->sharedKey, j->peakMem, j->peakCPU, elapsed);
   if (!pattern(j->key) && !expensive(j->peakMem, j->peakCPU))
     return;
   learn(j->key, j->peakMem, j->peakCPU, elapsed);

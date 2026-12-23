@@ -31,7 +31,7 @@
 #define EQ(a, b) (strcmp((a), (b)) == 0)
 #define HAS(a, b) (strstr((a), (b)) != NULL)
 #define MAXJ 4096
-#define MAXP 4096
+#define MAXP 8192
 #define OBSERVE 1.5
 enum Scope { IGNORE, INDIRECT, BATCH };
 enum Delay {
@@ -97,8 +97,9 @@ typedef struct {
   enum Delay delay, squeeze;
   int position;
   unsigned predictionRevision;
-  uint64_t ticket, fillThrough, commandKey;
+  uint64_t ticket, fillThrough, commandKey, sharedKey;
   bool launch, gitLaunch, runLaunch, granted, detachedTest, testRunner, sessionLeader, gitReader, managed;
+  bool expedited, reclaim;
   int stream;
   bool eligible, held, active, observing, waitingChild, priority, priorityOnly, material;
   bool guarded, learnable, seeded, learned, wasParent, seen, pending, backfilled, adjusted, probe;

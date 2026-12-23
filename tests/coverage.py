@@ -108,7 +108,9 @@ with tempfile.TemporaryDirectory(prefix='devq-sandbox-coverage-') as tmp:
         transfer = start(git, 'fetch')
         wait(lambda: f'{transfer.pid}  accounted ' in status())
         expect(*tests, reader.pid)
-        assert all(p.poll() is None and os.getpriority(os.PRIO_PROCESS, p.pid) == 0
+        # Fixtures inherit the priority of this run, so compare with it.
+        usual = os.getpriority(os.PRIO_PROCESS, 0)
+        assert all(p.poll() is None and os.getpriority(os.PRIO_PROCESS, p.pid) == usual
                    for p in (commit, transfer))
         print('PASS Git reader waits, commit stays protected and live fetch is accounted', flush=True)
 

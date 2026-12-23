@@ -9,10 +9,13 @@ static void publish_waits(void) {
   struct proc_bsdinfo owner;
   if (!info(getpid(), &owner))
     return;
-  FILE *f = fopen("waiting.new", "w");
+  /* Clients need a recent stamp, not a rewrite on every scan. */
+  static char *shown;
+  char *text = NULL;
+  size_t size = 0;
+  FILE *f = open_memstream(&text, &size);
   if (!f)
     return;
-  fprintf(f, "v1 %d %llu %.6f %d\n", getpid(), birthof(&owner), now, n);
   for (int i = 0; i < n; i++) {
     Job *j = line[i];
     fprintf(f, "%d %llu %.6f %d %d\n", j->pid, j->birth, j->queued, j->position, shown_delay(j));
@@ -22,8 +25,20 @@ static void publish_waits(void) {
     if (line[i]->launch)
       fprintf(f, "browser %d\n", i + 1);
   bool failed = ferror(f);
-  if (fclose(f) || failed || rename("waiting.new", "waiting"))
+  if (fclose(f) || failed || (shown && last && now - last < 2 && EQ(shown, text))) {
+    free(text);
     return;
+  }
+  f = fopen("waiting.new", "w");
+  if (f)
+    fprintf(f, "v1 %d %llu %.6f %d\n%s", getpid(), birthof(&owner), now, n, text);
+  failed = !f || ferror(f);
+  if ((f && fclose(f)) || failed || rename("waiting.new", "waiting")) {
+    free(text);
+    return;
+  }
+  free(shown);
+  shown = text;
   pending = n > 0;
   last = now;
 }
@@ -103,10 +118,29 @@ static int read_waits(const char *path, int root) {
   }
   if (!feof(f) || ferror(f))
     goto invalid;
+  /* A process cannot move into another tree. Check each stranger once, not
+     on every poll of every wrapper. The queue order rarely changes. */
+  static struct {
+    int pid;
+    uint64_t birth;
+  } strangers[2][COUNT(notices)];
+  static int known, side, checkedRoot;
+  if (checkedRoot != root)
+    known = 0;
+  checkedRoot = root;
+  int next = 0, cursor = 0;
   for (int i = 0; i < total; i++) {
     Notice a = notices[i];
-    if (!in_tree(a.pid, root))
+    int k = cursor;
+    while (k < known && (strangers[side][k].pid != a.pid || strangers[side][k].birth != a.birth)) k++;
+    bool stranger = k < known;
+    if (stranger)
+      cursor = k + 1;
+    if (stranger || !in_tree(a.pid, root)) {
+      strangers[!side][next].pid = a.pid;
+      strangers[!side][next++].birth = a.birth;
       continue;
+    }
     enum HoldState state = process_state(a.pid, a.birth);
     if (state == GONE || (!a.launch && state == RUNNING))
       continue;
@@ -114,6 +148,8 @@ static int read_waits(const char *path, int root) {
       goto invalid;
     notices[count++] = a;
   }
+  side = !side;
+  known = next;
   fclose(f);
   return count;
 invalid:
@@ -307,7 +343,8 @@ static int run_command(const char *path, char **cmd) {
       reported = false;
       unavailable = false;
     }
-    struct timespec pause = {.tv_nsec = 150000000};
+    /* The child's exit and a cancellation both end this wait early. */
+    struct timespec pause = {.tv_nsec = 400000000};
     if (kq < 0)
       nanosleep(&pause, NULL);
     else
@@ -330,7 +367,7 @@ static int client_main(const char *state, int argc, char **argv) {
     return 2;
   if (EQ(argv[0], "wait")) {
     if (argc == 2 && EQ(argv[1], "browser"))
-      return await_launch(state, BROWSER_LAUNCH, NULL);
+      return await_admission(state, BROWSER_LAUNCH);
     if (argc == 2 && IS(argv[1], "--help", "-h")) {
       puts("devq wait browser\nWait for one launch. Start the browser only on exit 0.");
       return 0;
@@ -342,10 +379,12 @@ static int client_main(const char *state, int argc, char **argv) {
     return show_status();
   if (argc >= 2 && IS(argv[1], "-h", "--help")) {
     if (EQ(argv[0], "run"))
-      puts("devq run -- COMMAND [ARGS...]\n"
+      puts("devq run [--expedite] -- COMMAND [ARGS...]\n"
            "Run the command once. DevQ reports queue holds and releases on stderr.\n"
            "Recognized tests, builds and heavy Git commands wait before they start.\n"
            "A hold resumes automatically. External deadlines keep running.\n"
+           "--expedite puts the command and everything it starts ahead of all other jobs.\n"
+           "Keep it for urgent repairs. Critical memory pressure and heat still hold it.\n"
            "Example: devq run -- make test");
     else
       puts("devq why [--json] [PID]\n"
@@ -355,18 +394,21 @@ static int client_main(const char *state, int argc, char **argv) {
     return 0;
   }
   if (EQ(argv[0], "run")) {
-    if (argc > 1 && argv[1][0] == '-' && !EQ(argv[1], "--"))
+    /* The daemon reads --expedite from this process, so it is not forwarded. */
+    int offset = argc > 1 && EQ(argv[1], "--expedite") ? 2 : 1;
+    if (argc > offset && EQ(argv[offset], "--"))
+      offset++;
+    else if (argc > offset && argv[offset][0] == '-')
       goto usage;
-    int offset = argc > 1 && EQ(argv[1], "--") ? 2 : 1;
     if (argc > offset) {
       char **cmd = argv + offset;
       if (EQ(base(cmd[0]), "git") && git_mode(argc - offset, cmd) != GIT_SKIP &&
           !interactive_args(argc - offset, cmd) && !snapshot() && !inside_git(getppid())) {
-        int result = await_launch(state, GIT_LAUNCH, NULL);
+        int result = await_admission(state, GIT_LAUNCH);
         if (result)
           return result;
       } else if (heavy_command(argc - offset, cmd, 0)) {
-        int result = await_command(state);
+        int result = await_admission(state, RUN_LAUNCH);
         if (result)
           return result;
       }
@@ -407,7 +449,7 @@ static int client_main(const char *state, int argc, char **argv) {
     return n < 0 ? 3 : 0;
   }
 usage:
-  fprintf(stderr, "Usage: devq why [--json] [PID] | devq run -- command [args...]\n"
+  fprintf(stderr, "Usage: devq why [--json] [PID] | devq run [--expedite] -- command [args...]\n"
                   "PID must be a local process ID, never a tool session ID.\n");
   return 2;
 }
